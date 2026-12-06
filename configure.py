@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from tools import ninja_syntax
 from tools.android_build import android_configure_inputs, generate_android_build
+from tools.ios_guest_build import generate_ios_guest_build, ios_guest_configure_inputs
 from tools.linux_build import check_profile_options, generate_linux_build, linux_configure_inputs
 from tools.web_build import generate_web_build, web_configure_inputs
 from tools.windows_build import generate_windows_build, windows_configure_inputs
@@ -94,6 +95,21 @@ parser.add_argument(
     type=str,
     help="Emscripten's emcc for `ninja web` (default: emcc on the PATH, then EMSDK's or ~/emsdk's)",
 )
+parser.add_argument(
+    "--ios",
+    action="store_true",
+    help="generate the iOS guest build (`ninja ios_guest`)",
+)
+parser.add_argument(
+    "--ios-llvm",
+    default="/opt/homebrew/opt/llvm",
+    help="LLVM prefix with arm64_32 clang for the iOS guest",
+)
+parser.add_argument(
+    "--ios-lld",
+    default="/opt/homebrew/opt/lld/bin/ld.lld",
+    help="ld.lld executable for linking the iOS guest ELF",
+)
 
 # no need to spam those extra flags when running on Windows
 if not is_windows():
@@ -146,6 +162,9 @@ sln = SimpleNamespace(
     android_ndk=args.android_ndk,
     android_guest_cc=args.android_guest_cc,
     web_emcc=args.web_emcc,
+    ios=args.ios,
+    ios_llvm=args.ios_llvm,
+    ios_lld=args.ios_lld,
 )
 if not is_windows():
     sln.windows_cc = args.windows_cc
@@ -171,6 +190,7 @@ n.newline()
 
 generate_linux_build(n, sln)
 generate_android_build(n, sln)
+generate_ios_guest_build(n, sln)
 generate_windows_build(n, sln)
 generate_web_build(n, sln)
 
@@ -189,6 +209,7 @@ n.build(
         Path("tools/ninja_syntax.py"),
         *linux_configure_inputs(),
         *android_configure_inputs(),
+        *ios_guest_configure_inputs(),
         *windows_configure_inputs(),
         *web_configure_inputs(),
     ],

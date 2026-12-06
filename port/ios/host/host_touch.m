@@ -1,0 +1,1039 @@
+/* UIKit touch controls + iPhone Duo DS-mode split screen & UNSC MJOLNIR skin.
+   Uses the exact unified layout geometry, enlarged (+17%) dynamic left thumbstick,
+   and full right-half swipe aiming shared across all iPhone Duo ports. */
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
+#include <SDL3/SDL.h>
+#include "ios_host.h"
+#import "host_orientation.h"
+#import "HaloDuoLayout.h"
+#import "HaloDSSkin.h"
+#include <math.h>
+#include <string.h>
+
+static SDL_Joystick *touch_joystick;
+static SDL_JoystickID touch_id, primary_hardware;
+
+@class HaloDuoContainerVC;
+@class HaloControls;
+static __weak HaloDuoContainerVC *g_duo_container;
+static __weak HaloControls *g_controls_view;
+
+static void button_state(int button, BOOL down) {
+    if (touch_joystick) SDL_SetJoystickVirtualButton(touch_joystick, button, down);
+}
+static void axis_state(int axis, float value) {
+    if (touch_joystick) SDL_SetJoystickVirtualAxis(touch_joystick, axis, (Sint16)(fmaxf(-1.0f, fminf(1.0f, value)) * 32767.0f));
+}
+
+void host_ios_touch_initialize(void) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+    desc.name = "Halo Touch Controls";
+    touch_id = SDL_AttachVirtualJoystick(&desc);
+    touch_joystick = SDL_OpenJoystick(touch_id);
+    if (!touch_joystick) host_fatal("Could not initialize touch controls: %s", SDL_GetError());
+    axis_state(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -1.0f);
+    axis_state(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -1.0f);
+}
+
+static void notify_hardware_controller_state(BOOL connected);
+
+int host_ios_gamepads(uint32_t *out, int capacity) {
+    int count = 0, used = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    SDL_JoystickID prev_hw = primary_hardware;
+    primary_hardware = 0;
+    if (capacity > 0 && touch_id) out[used++] = touch_id;
+    for (int i = 0; i < count; i++) {
+        if (ids[i] == touch_id) continue;
+        if (!primary_hardware) {
+            primary_hardware = ids[i];
+            if (!SDL_GetGamepadFromID(ids[i])) SDL_OpenGamepad(ids[i]);
+        } else if (used < capacity) {
+            out[used++] = ids[i];
+        }
+    }
+    SDL_free(ids);
+    if ((prev_hw != 0) != (primary_hardware != 0)) {
+        notify_hardware_controller_state(primary_hardware != 0);
+    }
+    return used;
+}
+
+int host_ios_gamepad_type(SDL_Gamepad *pad) {
+    return SDL_GetGamepadID(pad) == touch_id ? SDL_GAMEPAD_TYPE_XBOX360 : SDL_GetGamepadType(pad);
+}
+
+int host_ios_gamepad_axis(SDL_Gamepad *pad, int axis) {
+    int value = SDL_GetGamepadAxis(pad, axis);
+    if (SDL_GetGamepadID(pad) == touch_id && primary_hardware) {
+        SDL_Gamepad *hw = SDL_GetGamepadFromID(primary_hardware);
+        if (hw) {
+            int physical = SDL_GetGamepadAxis(hw, axis);
+            if (abs(physical) > abs(value)) value = physical;
+        }
+    }
+    return value;
+}
+
+int host_ios_gamepad_button(SDL_Gamepad *pad, int button) {
+    SDL_Gamepad *hw = (SDL_GetGamepadID(pad) == touch_id && primary_hardware)
+        ? SDL_GetGamepadFromID(primary_hardware) : NULL;
+    return SDL_GetGamepadButton(pad, button) || (hw && SDL_GetGamepadButton(hw, button));
+}
+
+void host_ios_touch_reset(void) {
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++) button_state(i, NO);
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++) {
+        axis_state(i, i >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? -1.0f : 0.0f);
+    }
+}
+
+/* ---------- Unified layout constants (matching DmGamepad.m across all Duo games) */
+
+static const CGFloat
+    H_STICK_X     = 96.0,   /* left stick center from outer edge */
+    H_FACE_X      = 96.0,   /* ABXY diamond center from outer edge */
+    H_PAD_Y       = 96.0,   /* stick & ABXY center from bottom */
+    H_STICK_R     = 90.0,   /* +17% enlarged left stick radius */
+    H_KNOB_R      = 35.0,   /* +17% enlarged left stick knob radius */
+    H_STICK_GRAB  = 1.55,   /* generous grab radius around left stick */
+    H_STICK_DRIFT = 0.65,   /* dynamic left stick max center shift from home */
+    H_FULL        = 0.78,   /* full tilt fraction of ring radius */
+    H_DEAD        = 0.09,   /* stick deadzone fraction */
+    H_FACE_GAP    = 54.0,   /* ABXY key distance from diamond center */
+    H_FACE_R      = 31.5,   /* ABXY key radius */
+    H_LOW_X       = 248.0,  /* D-pad center from outer left edge */
+    H_LOW_Y       = 64.0,   /* D-pad center from bottom */
+    H_DPAD_R      = 46.0,   /* D-pad arm outer radius */
+    H_DPAD_ARM_W  = 16.5,   /* D-pad arm half-width */
+    H_DPAD_GRAB   = 1.25,   /* D-pad grab radius multiplier */
+    H_LOOK_R      = 64.0,   /* dynamic right-half swipe camera stick radius */
+    H_LOOK_KNOB_R = 24.0,   /* floating right-half reticle knob radius */
+    H_SHLD_X      = 46.0,   /* trigger/bumper center from outer edge */
+    H_TRIG_Y      = 40.0,   /* trigger center from top */
+    H_BMP_Y       = 108.0,  /* bumper center from top */
+    H_CLICK_X     = 112.0,  /* L3/R3 center from outer edge */
+    H_CLICK_R     = 17.0,   /* L3/R3 button radius */
+    H_PILL_DX     = 58.0,   /* BACK / PAUSE horizontal offset from midline */
+    H_PILL_Y      = 24.0;   /* top system pills center Y from top */
+
+/* ---------- Multi-touch unified tracker + flat wireframe / DS skin renderer */
+
+typedef NS_ENUM(NSInteger, HaloTouchRole) {
+    HaloTouchNone = 0,
+    HaloTouchButton,      /* locked on one button index (4..11) */
+    HaloTouchFace,        /* slide-across Xbox ABXY diamond (0..3) */
+    HaloTouchDpad,        /* 8-way D-pad (12..15) */
+    HaloTouchMoveStick,   /* dynamic left analog stick */
+    HaloTouchLookSwipe,   /* dynamic right-half camera swipe stick */
+    HaloTouchHide,        /* HIDE / SHOW toggle pill */
+};
+
+typedef struct {
+    __unsafe_unretained UITouch *touch;
+    HaloTouchRole role;
+    int buttonIndex;
+    CGPoint origin;       /* dynamic center for MOVE or LOOK */
+    CGPoint point;        /* current touch position */
+} HaloTouchSlot;
+
+#define HALO_MAX_TOUCHES 16
+
+static CGPathRef make_circle_path(CGPoint c, CGFloat r) {
+    return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL);
+}
+
+static CGPathRef make_dpad_arm_path(CGPoint c, CGFloat R, CGFloat w, CGFloat inR, CGFloat angle, CGFloat round) {
+    CGPoint v[5] = {{-w, -R}, {w, -R}, {w, -(inR + w)}, {0, -inR}, {-w, -(inR + w)}};
+    CGFloat cs = cos(angle), sn = sin(angle);
+    for (int i = 0; i < 5; i++) {
+        v[i] = CGPointMake(c.x + v[i].x * cs - v[i].y * sn, c.y + v[i].x * sn + v[i].y * cs);
+    }
+    CGMutablePathRef p = CGPathCreateMutable();
+    CGPathMoveToPoint(p, NULL, (v[4].x + v[0].x) * 0.5, (v[4].y + v[0].y) * 0.5);
+    for (int i = 0; i < 5; i++) {
+        CGPathAddArcToPoint(p, NULL, v[i].x, v[i].y, v[(i + 1) % 5].x, v[(i + 1) % 5].y, round);
+    }
+    CGPathCloseSubpath(p);
+    return p;
+}
+
+static void set_shape_path(CAShapeLayer *layer, CGPathRef path) {
+    layer.path = path;
+    CGPathRelease(path);
+}
+
+static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat width) {
+    CTFontRef f = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, fs, NULL);
+    t.font = f;
+    t.fontSize = fs;
+    CGFloat h = CTFontGetAscent(f) + CTFontGetDescent(f) + CTFontGetLeading(f);
+    t.frame = CGRectMake(c.x - width * 0.5, c.y - h * 0.5, width, h);
+    CFRelease(f);
+}
+
+@interface HaloControls : UIView
+@property (nonatomic, strong) HaloDSSkin *dsSkin;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *haptics;
+@property (nonatomic) HaloDuoLayout duoLayout;
+@property (nonatomic) HaloDSSkinGeometry geom;
+@property (nonatomic) BOOL userHidden;
+@property (nonatomic) BOOL hardwareConnected;
+- (void)arrangeLayout:(HaloDuoLayout)layout;
+- (void)setHardwareControllerConnected:(BOOL)connected;
+@end
+
+@implementation HaloControls {
+    HaloTouchSlot _slots[HALO_MAX_TOUCHES];
+    int _slotCount;
+    uint32_t _lastButtonMask;
+
+    /* Translucent flat-landscape wireframe layers (hidden in DS mode when HaloDSSkin is active) */
+    CALayer *_wireRoot;
+    CALayer *_wireControls;
+    CAShapeLayer *_wireBtn[HALO_DS_COUNT];
+    CATextLayer *_wireLbl[12];
+    CAShapeLayer *_wireHide;
+    CATextLayer *_wireHideLbl;
+    CAShapeLayer *_wireMoveRing;
+    CAShapeLayer *_wireMoveKnob;
+    CAShapeLayer *_wireLookRing;
+    CAShapeLayer *_wireLookKnob;
+}
+
+static UIColor *w_idle, *w_on, *w_line, *w_ring, *w_text, *w_textOn;
+
+static CAShapeLayer *make_wire_shape(CALayer *parent) {
+    CAShapeLayer *l = [CAShapeLayer layer];
+    l.fillColor = w_idle.CGColor;
+    l.strokeColor = w_line.CGColor;
+    l.lineWidth = 1.4;
+    [parent addSublayer:l];
+    return l;
+}
+
+static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
+    CATextLayer *t = [CATextLayer layer];
+    t.string = text;
+    t.alignmentMode = kCAAlignmentCenter;
+    t.foregroundColor = w_text.CGColor;
+    [parent addSublayer:t];
+    return t;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.multipleTouchEnabled = YES;
+    self.opaque = NO;
+    self.backgroundColor = UIColor.clearColor;
+    self.haptics = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        w_idle   = [UIColor colorWithWhite:1 alpha:0.14];
+        w_on     = [UIColor colorWithWhite:1 alpha:0.44];
+        w_line   = [UIColor colorWithWhite:1 alpha:0.40];
+        w_ring   = [UIColor colorWithWhite:1 alpha:0.06];
+        w_text   = [UIColor colorWithWhite:1 alpha:0.72];
+        w_textOn = [UIColor colorWithWhite:0 alpha:0.78];
+    });
+
+    /* DS-mode skin layer */
+    self.dsSkin = [[HaloDSSkin alloc] init];
+    [self.dsSkin attachToLayer:self.layer];
+
+    /* Flat-landscape wireframe layers */
+    _wireRoot = [CALayer layer];
+    [self.layer addSublayer:_wireRoot];
+    _wireControls = [CALayer layer];
+    [_wireRoot addSublayer:_wireControls];
+
+    _wireMoveRing = make_wire_shape(_wireControls);
+    _wireMoveRing.fillColor = w_ring.CGColor;
+    _wireMoveKnob = make_wire_shape(_wireControls);
+
+    _wireLookRing = make_wire_shape(_wireControls);
+    _wireLookRing.fillColor = w_ring.CGColor;
+    _wireLookRing.hidden = YES;
+    _wireLookKnob = make_wire_shape(_wireControls);
+    _wireLookKnob.hidden = YES;
+
+    static NSString *const names[12] = {
+        @"A", @"B", @"X", @"Y",
+        @"FIRE", @"GREN", @"LIGHT", @"SWAP",
+        @"L3", @"R3", @"PAUSE", @"BACK"
+    };
+    for (int i = 0; i < HALO_DS_COUNT; i++) {
+        _wireBtn[i] = make_wire_shape(_wireControls);
+        if (i < 12) _wireLbl[i] = make_wire_text(_wireBtn[i], names[i]);
+    }
+    _wireHide = make_wire_shape(_wireRoot);
+    _wireHideLbl = make_wire_text(_wireHide, @"HIDE");
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reset)
+                                                 name:UIApplicationWillResignActiveNotification object:nil];
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)effectiveControlsHidden {
+    return self.userHidden || self.hardwareConnected;
+}
+
+- (void)reset {
+    _slotCount = 0;
+    _lastButtonMask = 0;
+    host_ios_touch_reset();
+    [self applyStateAndTriggerHaptics:NO];
+}
+
+- (void)toggleControls {
+    [self reset];
+    self.userHidden = !self.userHidden;
+    [self applyStateAndTriggerHaptics:NO];
+}
+
+- (void)setHardwareControllerConnected:(BOOL)connected {
+    if (self.hardwareConnected == connected) return;
+    self.hardwareConnected = connected;
+    if (connected) [self reset];
+    [self applyStateAndTriggerHaptics:NO];
+}
+
+- (HaloDSSkinGeometry)computeGeometryForLayout:(HaloDuoLayout)layout {
+    CGRect b = self.bounds;
+    UIEdgeInsets sa = self.safeAreaInsets;
+
+    /* Match DmGamepad's exact safe-area policy for both DS mode and flat landscape:
+       - Duo portrait (topSafeOnly): strip asymmetric side insets so controls stay symmetric.
+       - Landscape clamshell / flat landscape: use reduced symmetric corner insets so controls
+         never compress inward on compact displays while staying clear of Dynamic Island/notches. */
+    CGFloat sideInset = layout.topSafeOnly
+        ? 0.0
+        : (layout.separated ? MAX(sa.left, sa.right) : MIN(MAX(sa.left, sa.right) * 0.5, 24.0));
+    CGFloat topInset = layout.separated ? 0.0 : MAX(sa.top, 4.0);
+    CGFloat bottomInset = layout.separated ? MAX(sa.bottom, 0.0) : MAX(sa.bottom * 0.5, 6.0);
+
+    CGRect safeBounds = UIEdgeInsetsInsetRect(b, UIEdgeInsetsMake(topInset, sideInset, bottomInset, sideInset));
+    CGRect safe = CGRectIntersection(layout.controls, safeBounds);
+    if (CGRectIsEmpty(safe) || safe.size.width < 120 || safe.size.height < 80) safe = layout.controls;
+
+    /* Identical scaling unit u to DmGamepad.m */
+    CGFloat u = MIN(MIN(safe.size.height / 430.0, safe.size.width / 700.0), 1.3);
+    u = MAX(u, 0.45);
+
+    CGFloat minX = CGRectGetMinX(safe);
+    CGFloat maxX = CGRectGetMaxX(safe);
+    CGFloat minY = CGRectGetMinY(safe);
+    CGFloat maxY = CGRectGetMaxY(safe);
+    CGFloat midX = CGRectGetMidX(safe);
+
+    HaloDSSkinGeometry g;
+    memset(&g, 0, sizeof(g));
+    g.unit = u;
+    CGFloat deckTop = MIN(layout.foldTop, layout.controls.origin.y);
+    g.deckRect = CGRectMake(b.origin.x, deckTop, b.size.width, CGRectGetMaxY(b) - deckTop);
+    g.controlsRect = layout.controls;
+
+    /* Left thumb cluster: unified enlarged (+17%) MOVE stick + D-pad */
+    g.moveRingR  = H_STICK_R * u;
+    g.moveKnobR  = H_KNOB_R * u;
+    g.moveCenter = CGPointMake(minX + H_STICK_X * u, maxY - H_PAD_Y * u);
+
+    g.dpadR      = H_DPAD_R * u;
+    g.dpadArmW   = H_DPAD_ARM_W * u;
+    g.dpadCenter = CGPointMake(minX + H_LOW_X * u, maxY - H_LOW_Y * u);
+
+    /* Right thumb cluster: unified ABXY diamond mirroring left stick + floating LOOK reticle */
+    g.faceGap    = H_FACE_GAP * u;
+    g.faceR      = H_FACE_R * u;
+    g.faceCenter = CGPointMake(maxX - H_FACE_X * u, maxY - H_PAD_Y * u);
+
+    g.lookRingR  = H_LOOK_R * u;
+    g.lookKnobR  = H_LOOK_KNOB_R * u;
+    g.lookCenter = CGPointMake(midX + safe.size.width * 0.22, CGRectGetMidY(safe));
+
+    /* Top tactical shoulder row (exact center alignment with DmGamepad's ZL/L/L3 & ZR/R/R3) */
+    CGFloat trigW = 76.0 * u, trigH = 40.0 * u;
+    CGFloat bmpW  = 74.0 * u, bmpH  = 34.0 * u;
+    CGFloat trigY = minY + H_TRIG_Y * u;
+    CGFloat bmpY  = minY + H_BMP_Y * u;
+    CGFloat shldL = minX + H_SHLD_X * u;
+    CGFloat shldR = maxX - H_SHLD_X * u;
+
+    g.grenadeRect  = CGRectMake(shldL - trigW * 0.5, trigY - trigH * 0.5, trigW, trigH);
+    g.swapGRect    = CGRectMake(shldL - bmpW * 0.5,  bmpY  - bmpH  * 0.5, bmpW,  bmpH);
+    g.crouchR      = H_CLICK_R * u;
+    g.crouchCenter = CGPointMake(minX + H_CLICK_X * u, trigY);
+
+    g.fireRect     = CGRectMake(shldR - trigW * 0.5, trigY - trigH * 0.5, trigW, trigH);
+    g.lightRect    = CGRectMake(shldR - bmpW * 0.5,  bmpY  - bmpH  * 0.5, bmpW,  bmpH);
+    g.zoomR        = H_CLICK_R * u;
+    g.zoomCenter   = CGPointMake(maxX - H_CLICK_X * u, trigY);
+
+    /* Center system pills (exact center alignment with DmGamepad's − / Gear / +) */
+    CGFloat pillW = 56.0 * u, pillH = 28.0 * u, hideW = 48.0 * u, hideH = 26.0 * u;
+    CGFloat pillY = minY + H_PILL_Y * u;
+    g.backRect  = CGRectMake(midX - H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
+    g.hideRect  = CGRectMake(midX - hideW * 0.5,                 pillY - hideH * 0.5, hideW, hideH);
+    g.pauseRect = CGRectMake(midX + H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
+
+    g.hideControls = self.effectiveControlsHidden;
+    return g;
+}
+
+- (void)layoutWireframe:(HaloDSSkinGeometry)g scale:(CGFloat)scale {
+    CGFloat u = g.unit;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _wireRoot.frame = self.layer.bounds;
+    _wireControls.frame = _wireRoot.bounds;
+    _wireRoot.hidden = self.duoLayout.separated;
+    if (self.duoLayout.separated) {
+        [CATransaction commit];
+        return;
+    }
+
+    for (int i = 0; i < 12; i++) _wireLbl[i].contentsScale = scale;
+    _wireHideLbl.contentsScale = scale;
+
+    /* Xbox ABXY face buttons */
+    CGPoint fPos[4] = {
+        CGPointMake(g.faceCenter.x, g.faceCenter.y + g.faceGap), /* A bottom */
+        CGPointMake(g.faceCenter.x + g.faceGap, g.faceCenter.y), /* B right */
+        CGPointMake(g.faceCenter.x - g.faceGap, g.faceCenter.y), /* X left */
+        CGPointMake(g.faceCenter.x, g.faceCenter.y - g.faceGap), /* Y top */
+    };
+    for (int i = 0; i < 4; i++) {
+        set_shape_path(_wireBtn[i], make_circle_path(fPos[i], g.faceR));
+        place_wire_label(_wireLbl[i], fPos[i], 20 * u, g.faceR * 2);
+    }
+
+    /* Triggers, bumpers, system pills */
+    CGRect pills[6] = { g.fireRect, g.grenadeRect, g.lightRect, g.swapGRect, g.pauseRect, g.backRect };
+    int pIdx[6] = { HALO_DS_FIRE, HALO_DS_GRENADE, HALO_DS_LIGHT, HALO_DS_SWAP_G, HALO_DS_PAUSE, HALO_DS_BACK };
+    for (int i = 0; i < 6; i++) {
+        CGRect rc = pills[i];
+        int b = pIdx[i];
+        CGFloat cr = rc.size.height * 0.5;
+        set_shape_path(_wireBtn[b], CGPathCreateWithRoundedRect(rc, cr, cr, NULL));
+        place_wire_label(_wireLbl[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 12.5 * u, rc.size.width);
+    }
+
+    /* L3 / R3 */
+    set_shape_path(_wireBtn[HALO_DS_CROUCH], make_circle_path(g.crouchCenter, g.crouchR));
+    place_wire_label(_wireLbl[HALO_DS_CROUCH], g.crouchCenter, 12.5 * u, g.crouchR * 2.2);
+    set_shape_path(_wireBtn[HALO_DS_ZOOM], make_circle_path(g.zoomCenter, g.zoomR));
+    place_wire_label(_wireLbl[HALO_DS_ZOOM], g.zoomCenter, 12.5 * u, g.zoomR * 2.2);
+
+    /* HIDE / SHOW */
+    CGFloat hcr = g.hideRect.size.height * 0.5;
+    set_shape_path(_wireHide, CGPathCreateWithRoundedRect(g.hideRect, hcr, hcr, NULL));
+    place_wire_label(_wireHideLbl, CGPointMake(CGRectGetMidX(g.hideRect), CGRectGetMidY(g.hideRect)), 10.5 * u, g.hideRect.size.width);
+
+    /* 4-way D-pad arms */
+    static const struct { int idx; CGFloat angle; } arms[4] = {
+        {HALO_DS_UP, 0}, {HALO_DS_RIGHT, M_PI_2}, {HALO_DS_DOWN, M_PI}, {HALO_DS_LEFT, -M_PI_2}
+    };
+    for (int i = 0; i < 4; i++) {
+        set_shape_path(_wireBtn[arms[i].idx],
+                       make_dpad_arm_path(g.dpadCenter, g.dpadR, g.dpadArmW, 11 * u, arms[i].angle, 6 * u));
+    }
+
+    /* Dynamic MOVE stick ring & knob */
+    _wireMoveRing.bounds = CGRectMake(0, 0, 2 * g.moveRingR, 2 * g.moveRingR);
+    set_shape_path(_wireMoveRing, make_circle_path(CGPointMake(g.moveRingR, g.moveRingR), g.moveRingR));
+    _wireMoveRing.position = g.moveCenter;
+
+    _wireMoveKnob.bounds = CGRectMake(0, 0, 2 * g.moveKnobR, 2 * g.moveKnobR);
+    set_shape_path(_wireMoveKnob, make_circle_path(CGPointMake(g.moveKnobR, g.moveKnobR), g.moveKnobR));
+    _wireMoveKnob.position = g.moveCenter;
+
+    /* Dynamic floating LOOK reticle */
+    _wireLookRing.bounds = CGRectMake(0, 0, 2 * g.lookRingR, 2 * g.lookRingR);
+    set_shape_path(_wireLookRing, make_circle_path(CGPointMake(g.lookRingR, g.lookRingR), g.lookRingR));
+    _wireLookKnob.bounds = CGRectMake(0, 0, 2 * g.lookKnobR, 2 * g.lookKnobR);
+    set_shape_path(_wireLookKnob, make_circle_path(CGPointMake(g.lookKnobR, g.lookKnobR), g.lookKnobR));
+
+    [CATransaction commit];
+}
+
+- (void)arrangeLayout:(HaloDuoLayout)layout {
+    BOOL wasSeparated = self.duoLayout.separated;
+    self.duoLayout = layout;
+    if (wasSeparated != layout.separated) [self reset];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat scale = MAX(self.window.screen.scale ?: UIScreen.mainScreen.scale, 1.0);
+    HaloDSSkinGeometry g = [self computeGeometryForLayout:self.duoLayout];
+    self.geom = g;
+    if (self.duoLayout.separated) {
+        [self.dsSkin configureActive:YES geometry:g scale:scale];
+    } else {
+        HaloDSSkinGeometry empty;
+        memset(&empty, 0, sizeof(empty));
+        [self.dsSkin configureActive:NO geometry:empty scale:scale];
+    }
+    [self layoutWireframe:g scale:scale];
+    [self applyStateAndTriggerHaptics:NO];
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.duoLayout.separated) {
+        return CGRectContainsPoint(self.geom.deckRect, point);
+    }
+    if (self.hardwareConnected) return NO;
+    if (self.userHidden) {
+        return CGRectContainsPoint(CGRectInset(self.geom.hideRect, -12, -12), point);
+    }
+    return CGRectContainsPoint(self.bounds, point);
+}
+
+/* ---------- Unified dynamic multi-touch engine (DS mode + flat landscape) */
+
+static CGFloat pt_dist(CGPoint a, CGPoint b) {
+    return hypot(a.x - b.x, a.y - b.y);
+}
+
+- (CGPoint)clampedMoveCenterForPoint:(CGPoint)p {
+    HaloDSSkinGeometry g = self.geom;
+    CGPoint home = g.moveCenter;
+    CGFloat R = g.moveRingR;
+    CGFloat maxDrift = R * H_STICK_DRIFT;
+    CGFloat dx = p.x - home.x, dy = p.y - home.y, d = hypot(dx, dy);
+    if (d > maxDrift && d > 0.001) { dx *= maxDrift / d; dy *= maxDrift / d; }
+    CGPoint c = CGPointMake(home.x + dx, home.y + dy);
+    CGRect lim = CGRectInset(g.controlsRect, R * 0.45, R * 0.45);
+    if (!CGRectIsEmpty(lim)) {
+        c.x = MIN(MAX(c.x, CGRectGetMinX(lim)), CGRectGetMaxX(lim));
+        c.y = MIN(MAX(c.y, CGRectGetMinY(lim)), CGRectGetMaxY(lim));
+    }
+    CGFloat dpadGuard = g.dpadCenter.x - g.dpadR - R * 0.35;
+    if (dpadGuard > home.x) c.x = MIN(c.x, dpadGuard);
+    return c;
+}
+
+static uint32_t face_mask_for_point(HaloDSSkinGeometry g, CGPoint p) {
+    CGPoint pos[4] = {
+        CGPointMake(g.faceCenter.x, g.faceCenter.y + g.faceGap), /* A bottom (Xbox) */
+        CGPointMake(g.faceCenter.x + g.faceGap, g.faceCenter.y), /* B right */
+        CGPointMake(g.faceCenter.x - g.faceGap, g.faceCenter.y), /* X left */
+        CGPointMake(g.faceCenter.x, g.faceCenter.y - g.faceGap), /* Y top */
+    };
+    uint32_t m = 0;
+    CGFloat hitR = MAX(g.faceR * 1.25, 22.0);
+    for (int i = 0; i < 4; i++) {
+        if (pt_dist(p, pos[i]) <= hitR) m |= (1u << i);
+    }
+    if (m) return m;
+    /* Fallback to nearest button within diamond grab envelope */
+    int best = -1;
+    CGFloat bestD = g.faceR * 1.55;
+    for (int i = 0; i < 4; i++) {
+        CGFloat d = pt_dist(p, pos[i]);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    return best >= 0 ? (1u << best) : 0u;
+}
+
+static uint32_t dpad_mask_for_point(HaloDSSkinGeometry g, CGPoint p) {
+    CGFloat dx = p.x - g.dpadCenter.x;
+    CGFloat dy = p.y - g.dpadCenter.y;
+    if (hypot(dx, dy) < g.dpadR * 0.22) return 0;
+    CGFloat deg = atan2(dy, dx) * (180.0 / M_PI);
+    uint32_t m = 0;
+    if (deg > -157.5 && deg < -22.5) m |= (1u << HALO_DS_UP);
+    if (deg > 22.5 && deg < 157.5)   m |= (1u << HALO_DS_DOWN);
+    if (deg > -67.5 && deg < 67.5)   m |= (1u << HALO_DS_RIGHT);
+    if (deg < -112.5 || deg > 112.5) m |= (1u << HALO_DS_LEFT);
+    return m;
+}
+
+static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFrac, CGFloat fullFrac,
+                       float *outX, float *outY, CGPoint *outVisualOffset) {
+    CGFloat dx = p.x - center.x;
+    CGFloat dy = p.y - center.y;
+    CGFloat dist = hypot(dx, dy);
+    CGFloat visDist = MIN(dist, ringR);
+    if (dist > 0.001) {
+        *outVisualOffset = CGPointMake(dx / dist * visDist, dy / dist * visDist);
+    } else {
+        *outVisualOffset = CGPointZero;
+    }
+    CGFloat dead = ringR * deadFrac;
+    CGFloat full = MAX(ringR * fullFrac, dead + 1.0);
+    if (dist <= dead) {
+        *outX = 0.0f;
+        *outY = 0.0f;
+        return;
+    }
+    CGFloat mag = MIN((dist - dead) / (full - dead), 1.0);
+    *outX = (float)(dx / dist * mag);
+    *outY = (float)(dy / dist * mag);
+}
+
+- (BOOL)hasActiveRole:(HaloTouchRole)role {
+    for (int i = 0; i < _slotCount; i++) if (_slots[i].role == role) return YES;
+    return NO;
+}
+
+- (void)classifyTouch:(UITouch *)touch atPoint:(CGPoint)p intoSlot:(HaloTouchSlot *)slot {
+    HaloDSSkinGeometry g = self.geom;
+    slot->touch = touch;
+    slot->role = HaloTouchNone;
+    slot->buttonIndex = -1;
+    slot->origin = p;
+    slot->point = p;
+
+    /* HIDE / SHOW pill always responds when no hardware controller is connected */
+    if (!self.hardwareConnected && CGRectContainsPoint(CGRectInset(g.hideRect, -10, -10), p)) {
+        slot->role = HaloTouchHide;
+        return;
+    }
+    if (self.effectiveControlsHidden) return;
+
+    /* Rectangular pills & triggers/bumpers */
+    CGRect rects[6] = { g.fireRect, g.grenadeRect, g.lightRect, g.swapGRect, g.pauseRect, g.backRect };
+    int ids[6] = { HALO_DS_FIRE, HALO_DS_GRENADE, HALO_DS_LIGHT, HALO_DS_SWAP_G, HALO_DS_PAUSE, HALO_DS_BACK };
+    for (int i = 0; i < 6; i++) {
+        if (CGRectContainsPoint(CGRectInset(rects[i], -8, -8), p)) {
+            slot->role = HaloTouchButton;
+            slot->buttonIndex = ids[i];
+            return;
+        }
+    }
+
+    /* Circular L3 / R3 buttons */
+    if (pt_dist(p, g.crouchCenter) <= MAX(g.crouchR * 1.4, 22.0)) {
+        slot->role = HaloTouchButton;
+        slot->buttonIndex = HALO_DS_CROUCH;
+        return;
+    }
+    if (pt_dist(p, g.zoomCenter) <= MAX(g.zoomR * 1.4, 22.0)) {
+        slot->role = HaloTouchButton;
+        slot->buttonIndex = HALO_DS_ZOOM;
+        return;
+    }
+
+    /* Closest normalized match among ABXY diamond, D-pad, and enlarged left MOVE stick */
+    CGFloat best = 1.0;
+    HaloTouchRole chosen = HaloTouchNone;
+
+    CGFloat fNorm = pt_dist(p, g.faceCenter) / (g.faceGap + MAX(g.faceR * 1.6, 22.0));
+    if (fNorm <= best) { best = fNorm; chosen = HaloTouchFace; }
+
+    CGFloat dNorm = pt_dist(p, g.dpadCenter) / MAX(g.dpadR * H_DPAD_GRAB, 22.0);
+    if (dNorm < best) { best = dNorm; chosen = HaloTouchDpad; }
+
+    if (![self hasActiveRole:HaloTouchMoveStick]) {
+        CGFloat mNorm = pt_dist(p, g.moveCenter) / MAX(g.moveRingR * H_STICK_GRAB, 22.0);
+        if (mNorm < best) { best = mNorm; chosen = HaloTouchMoveStick; }
+    }
+
+    /* Any empty space on the ENTIRE right half triggers dynamic LOOK swipe aiming! */
+    if (chosen == HaloTouchNone && ![self hasActiveRole:HaloTouchLookSwipe] &&
+        p.x >= CGRectGetMidX(g.controlsRect) && p.y >= CGRectGetMinY(g.controlsRect)) {
+        chosen = HaloTouchLookSwipe;
+    }
+
+    /* Any empty space on the left half triggers the dynamic MOVE stick! */
+    if (chosen == HaloTouchNone && ![self hasActiveRole:HaloTouchMoveStick] &&
+        p.x < CGRectGetMidX(g.controlsRect) && p.y >= CGRectGetMinY(g.controlsRect)) {
+        chosen = HaloTouchMoveStick;
+    }
+
+    slot->role = chosen;
+    if (chosen == HaloTouchMoveStick) {
+        slot->origin = [self clampedMoveCenterForPoint:p];
+    } else if (chosen == HaloTouchLookSwipe) {
+        slot->origin = p;
+    }
+}
+
+- (void)applyStateAndTriggerHaptics:(BOOL)haptics {
+    uint32_t mask = 0;
+    float lx = 0, ly = 0, rx = 0, ry = 0;
+    CGPoint moveOrigin = self.geom.moveCenter;
+    CGPoint moveVis = CGPointZero;
+    CGPoint lookOrigin = self.geom.lookCenter;
+    CGPoint lookVis = CGPointZero;
+    BOOL moveHeld = NO, lookHeld = NO;
+
+    for (int i = 0; i < _slotCount; i++) {
+        HaloTouchSlot *s = &_slots[i];
+        switch (s->role) {
+            case HaloTouchButton:
+                if (s->buttonIndex >= 0 && s->buttonIndex < HALO_DS_COUNT) {
+                    mask |= (1u << s->buttonIndex);
+                }
+                break;
+            case HaloTouchFace:
+                mask |= face_mask_for_point(self.geom, s->point);
+                break;
+            case HaloTouchDpad:
+                mask |= dpad_mask_for_point(self.geom, s->point);
+                break;
+            case HaloTouchMoveStick:
+                moveHeld = YES;
+                moveOrigin = s->origin;
+                eval_stick(s->origin, self.geom.moveRingR, s->point, H_DEAD, H_FULL, &lx, &ly, &moveVis);
+                break;
+            case HaloTouchLookSwipe:
+                lookHeld = YES;
+                lookOrigin = s->origin;
+                eval_stick(s->origin, self.geom.lookRingR, s->point, 0.06, 0.88, &rx, &ry, &lookVis);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (haptics && (mask & ~_lastButtonMask) != 0) {
+        [self.haptics impactOccurredWithIntensity:0.6];
+    }
+    _lastButtonMask = mask;
+
+    /* Feed SDL virtual Xbox 360 gamepad */
+    button_state(SDL_GAMEPAD_BUTTON_SOUTH,          (mask >> HALO_DS_A) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_EAST,           (mask >> HALO_DS_B) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_WEST,           (mask >> HALO_DS_X) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_NORTH,          (mask >> HALO_DS_Y) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, (mask >> HALO_DS_LIGHT) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,  (mask >> HALO_DS_SWAP_G) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_LEFT_STICK,     (mask >> HALO_DS_CROUCH) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_RIGHT_STICK,    (mask >> HALO_DS_ZOOM) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_START,          (mask >> HALO_DS_PAUSE) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_BACK,           (mask >> HALO_DS_BACK) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_DPAD_UP,        (mask >> HALO_DS_UP) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_DPAD_DOWN,      (mask >> HALO_DS_DOWN) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_DPAD_LEFT,      (mask >> HALO_DS_LEFT) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_DPAD_RIGHT,     (mask >> HALO_DS_RIGHT) & 1u);
+
+    axis_state(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, ((mask >> HALO_DS_FIRE) & 1u) ? 1.0f : -1.0f);
+    axis_state(SDL_GAMEPAD_AXIS_LEFT_TRIGGER,  ((mask >> HALO_DS_GRENADE) & 1u) ? 1.0f : -1.0f);
+    axis_state(SDL_GAMEPAD_AXIS_LEFTX, lx);
+    axis_state(SDL_GAMEPAD_AXIS_LEFTY, ly);
+    axis_state(SDL_GAMEPAD_AXIS_RIGHTX, rx);
+    axis_state(SDL_GAMEPAD_AXIS_RIGHTY, ry);
+
+    CGPoint moveShift = CGPointMake(moveOrigin.x - self.geom.moveCenter.x,
+                                    moveOrigin.y - self.geom.moveCenter.y);
+    BOOL hidden = self.effectiveControlsHidden;
+
+    if (self.duoLayout.separated) {
+        [self.dsSkin updateButtons:mask
+                  moveCenterOffset:moveShift
+                        moveOffset:moveVis moveHeld:moveHeld
+                        lookCenter:lookOrigin
+                        lookOffset:lookVis lookHeld:lookHeld
+                    controlsHidden:hidden];
+    } else {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _wireControls.hidden = hidden;
+        _wireHide.hidden = self.hardwareConnected;
+        _wireHideLbl.string = self.userHidden ? @"SHOW" : @"HIDE";
+        for (int i = 0; i < HALO_DS_COUNT; i++) {
+            BOOL on = ((mask >> i) & 1u) != 0;
+            _wireBtn[i].fillColor = (on ? w_on : w_idle).CGColor;
+            if (i < 12) _wireLbl[i].foregroundColor = (on ? w_textOn : w_text).CGColor;
+        }
+        _wireMoveRing.position = moveOrigin;
+        _wireMoveKnob.position = CGPointMake(moveOrigin.x + moveVis.x, moveOrigin.y + moveVis.y);
+        _wireMoveKnob.fillColor = (moveHeld ? w_on : w_idle).CGColor;
+        _wireLookRing.hidden = !lookHeld;
+        _wireLookKnob.hidden = !lookHeld;
+        if (lookHeld) {
+            _wireLookRing.position = lookOrigin;
+            _wireLookKnob.position = CGPointMake(lookOrigin.x + lookVis.x, lookOrigin.y + lookVis.y);
+            _wireLookKnob.fillColor = w_on.CGColor;
+        }
+        [CATransaction commit];
+    }
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self.haptics prepare];
+    for (UITouch *t in touches) {
+        if (_slotCount >= HALO_MAX_TOUCHES) break;
+        CGPoint p = [t locationInView:self];
+        [self classifyTouch:t atPoint:p intoSlot:&_slots[_slotCount++]];
+    }
+    [self applyStateAndTriggerHaptics:YES];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    for (UITouch *t in touches) {
+        for (int i = 0; i < _slotCount; i++) {
+            if (_slots[i].touch == t) {
+                CGPoint p = [t locationInView:self];
+                _slots[i].point = p;
+                if (_slots[i].role == HaloTouchLookSwipe) {
+                    CGFloat d = pt_dist(p, _slots[i].origin);
+                    CGFloat R = self.geom.lookRingR;
+                    if (d > R && d > 0.001) {
+                        _slots[i].origin = CGPointMake(p.x - (p.x - _slots[i].origin.x) * R / d,
+                                                       p.y - (p.y - _slots[i].origin.y) * R / d);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    [self applyStateAndTriggerHaptics:YES];
+}
+
+- (void)removeTouches:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
+    BOOL toggleHide = NO;
+    for (UITouch *t in touches) {
+        for (int i = 0; i < _slotCount; i++) {
+            if (_slots[i].touch == t) {
+                if (!cancelled && _slots[i].role == HaloTouchHide) {
+                    CGPoint p = [t locationInView:self];
+                    if (CGRectContainsPoint(CGRectInset(self.geom.hideRect, -12, -12), p)) {
+                        toggleHide = YES;
+                    }
+                }
+                _slots[i] = _slots[--_slotCount];
+                break;
+            }
+        }
+    }
+    if (toggleHide) {
+        [self.haptics impactOccurredWithIntensity:0.5];
+        [self toggleControls];
+    } else {
+        [self applyStateAndTriggerHaptics:NO];
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self removeTouches:touches cancelled:NO];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self removeTouches:touches cancelled:YES];
+}
+@end
+
+static void notify_hardware_controller_state(BOOL connected) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [g_controls_view setHardwareControllerConnected:connected];
+    });
+}
+
+/* ---------- iPhone Duo Container View Controller (splits SDL GL view & DS deck) */
+
+@interface HaloDuoRootView : UIView
+@end
+
+@implementation HaloDuoRootView
+- (void)updateConstraints {
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind
+                            options:UIViewReservedRegionQueryOptionsIncludeInactive];
+        [self setNeedsLayout];
+    }
+#endif
+    [super updateConstraints];
+}
+@end
+
+@interface HaloDuoContainerVC : UIViewController
+@property (nonatomic, strong) UIViewController *sdlVC;
+@property (nonatomic, strong) HaloControls *controls;
+@property (nonatomic) BOOL partiallyOpen;
+@property (nonatomic) NSInteger hingeStatus;
+@property (nonatomic, copy) NSString *layoutLog;
+- (instancetype)initWithSDLController:(UIViewController *)sdlVC;
+- (void)refreshLayout;
+@end
+
+@implementation HaloDuoContainerVC
+- (instancetype)initWithSDLController:(UIViewController *)sdlVC {
+    if (!(self = [super initWithNibName:nil bundle:nil])) return nil;
+    _sdlVC = sdlVC;
+    return self;
+}
+
+- (void)loadView {
+    HaloDuoRootView *root = [[HaloDuoRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    root.backgroundColor = UIColor.blackColor;
+    self.view = root;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        __weak HaloDuoContainerVC *weakSelf = self;
+        [self.view addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
+            (void)interaction;
+            [weakSelf hingeChanged:update.hinge];
+        }]];
+    }
+#endif
+    if (self.sdlVC) {
+        [self addChildViewController:self.sdlVC];
+        self.sdlVC.view.autoresizingMask = UIViewAutoresizingNone;
+        self.sdlVC.view.frame = self.view.bounds;
+        [self.view addSubview:self.sdlVC.view];
+        [self.sdlVC didMoveToParentViewController:self];
+    }
+    self.controls = [[HaloControls alloc] initWithFrame:self.view.bounds];
+    self.controls.hardwareConnected = (primary_hardware != 0);
+    [self.view addSubview:self.controls];
+    g_controls_view = self.controls;
+}
+
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+- (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
+    NSInteger status = hinge ? hinge.status : UIHingeStatusUnknown;
+    BOOL changed = (self.hingeStatus != status);
+    self.hingeStatus = status;
+    host_ios_set_hinge_status(status);
+    self.partiallyOpen = (status == UIHingeStatusPartiallyOpen);
+    if (changed) {
+        host_logf(HOST_LOG_INFO, "Duo hinge status %ld, angle %.3f", (long)status, hinge.angle);
+        [self setNeedsUpdateOfSupportedInterfaceOrientations];
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+        if (@available(iOS 26.0, *)) [self setNeedsUpdateOfPrefersInterfaceOrientationLocked];
+#endif
+        if (status == UIHingeStatusClosed) {
+            host_ios_require_landscape(self.view.window);
+        }
+    }
+    [self.view setNeedsUpdateConstraints];
+    [self.view setNeedsLayout];
+}
+#endif
+
+- (void)refreshLayout {
+    [self.view setNeedsUpdateConstraints];
+    [self.view setNeedsLayout];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    if (CGRectIsEmpty(b)) return;
+
+    CGRect division = CGRectNull;
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        for (UIViewReservedRegion *region in [self.view reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind
+                                                                     options:UIViewReservedRegionQueryOptionsIncludeInactive]) {
+            CGRect candidate = halo_horizontal_division(b, region.frame);
+            if (CGRectIsNull(division) && !CGRectIsNull(candidate)) division = candidate;
+        }
+    }
+#endif
+
+    BOOL allowSplit = host_ios_allows_portrait(self.view.window.windowScene);
+    BOOL duoPortrait = allowSplit && b.size.height > b.size.width && (self.hingeStatus != 0 || !CGRectIsNull(division));
+    UIEdgeInsets gameInsets = halo_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
+    HaloDuoLayout layout = allowSplit
+        ? halo_duo_layout(b, gameInsets, self.partiallyOpen, division)
+        : (HaloDuoLayout){ b, b, NO, NO, 0 };
+    layout.topSafeOnly = duoPortrait;
+
+    if (self.sdlVC && !CGRectEqualToRect(self.sdlVC.view.frame, layout.game)) {
+        self.sdlVC.view.frame = layout.game;
+        [self.sdlVC.view setNeedsLayout];
+        [self.sdlVC.view layoutIfNeeded];
+    }
+    self.controls.frame = b;
+    [self.controls arrangeLayout:layout];
+
+    NSString *line = [NSString stringWithFormat:@"%s, hinge %ld%s, game %@, controls %@",
+        layout.separated ? "DS split" : "overlay",
+        (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "",
+        NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];
+    if (![line isEqualToString:self.layoutLog]) {
+        self.layoutLog = line;
+        host_logf(HOST_LOG_INFO, "duo layout: %s", line.UTF8String);
+    }
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return host_ios_allows_portrait(self.viewIfLoaded.window.windowScene)
+        ? UIInterfaceOrientationMaskAll
+        : UIInterfaceOrientationMaskLandscape;
+}
+
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
+}
+
+- (BOOL)prefersInterfaceOrientationLocked {
+    UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
+    if (host_ios_allows_portrait(scene)) return NO;
+    return UIInterfaceOrientationIsLandscape(scene.interfaceOrientation);
+}
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+@end
+
+void host_ios_scene_geometry_changed(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [g_duo_container refreshLayout];
+    });
+}
+
+void host_ios_touch_attach(SDL_Window *window) {
+    UIWindow *native = (__bridge UIWindow *)SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
+    if (!native) return;
+
+    /* Retire SDL's temporary launch window before entering the non-returning game loop. */
+    for (UIWindow *candidate in native.windowScene.windows) {
+        if (candidate != native && [NSStringFromClass(candidate.rootViewController.class) hasPrefix:@"SDLLaunch"]) {
+            candidate.hidden = YES;
+        }
+    }
+
+    UIViewController *sdlVC = native.rootViewController;
+    if (![sdlVC isKindOfClass:HaloDuoContainerVC.class]) {
+        HaloDuoContainerVC *container = [[HaloDuoContainerVC alloc] initWithSDLController:sdlVC];
+        g_duo_container = container;
+        native.rootViewController = container;
+    } else {
+        g_duo_container = (HaloDuoContainerVC *)sdlVC;
+    }
+
+    [native makeKeyAndVisible];
+    host_ios_require_landscape(native);
+    [native layoutIfNeeded];
+    host_logf(HOST_LOG_INFO, "Duo DS controls attached, window %.0fx%.0f",
+        native.bounds.size.width, native.bounds.size.height);
+}
