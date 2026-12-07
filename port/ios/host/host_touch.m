@@ -14,6 +14,53 @@
 
 static SDL_Joystick *touch_joystick;
 static SDL_JoystickID touch_id, primary_hardware;
+static SDL_WindowID g_sdl_window_id;
+
+static const float kHaloTrackpadLookSpeed      = 1.8f;   /* calibrated to Portal 2's 0.00395 rad/pt slow drag */
+static const float kHaloTrackballMaxVel        = 2000.0f;
+static const float kHaloTrackballMinLaunchVel  = 48.0f;
+static const float kHaloTrackballStopVel       = 10.0f;
+static const float kHaloTrackballDecay         = 7.2f;
+
+/* Smoothstep trackpad velocity acceleration (exact Portal 2 curve: 1.0x -> 2.4x over 300..1500 pt/s). */
+static float halo_trackpad_gain(double speed) {
+    const double low = 300.0, high = 1500.0, maxGain = 2.4;
+    double t = fmin(1.0, fmax(0.0, (speed - low) / (high - low)));
+    return (float)(1.0 + (maxGain - 1.0) * (t * t * (3.0 - 2.0 * t)));
+}
+
+static void push_trackpad_look(float dx, float dy) {
+    if (fabsf(dx) < 1e-4f && fabsf(dy) < 1e-4f) return;
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.windowID = g_sdl_window_id;
+    e.motion.which = 1;
+    e.motion.x = -1.0f;
+    e.motion.y = -1.0f;
+    e.motion.xrel = dx;
+    e.motion.yrel = dy;
+    SDL_PushEvent(&e);
+}
+
+@interface HaloDisplayLinkProxy : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic) SEL action;
+@end
+
+@implementation HaloDisplayLinkProxy
+- (void)tick:(CADisplayLink *)link {
+    id t = self.target;
+    if (t && self.action) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [t performSelector:self.action withObject:link];
+#pragma clang diagnostic pop
+    } else {
+        [link invalidate];
+    }
+}
+@end
 
 @class HaloDuoContainerVC;
 @class HaloControls;
@@ -142,16 +189,19 @@ typedef NS_ENUM(NSInteger, HaloTouchRole) {
     HaloTouchFace,        /* slide-across Xbox ABXY diamond (0..3) */
     HaloTouchDpad,        /* 8-way D-pad (12..15) */
     HaloTouchMoveStick,   /* dynamic left analog stick */
-    HaloTouchLookSwipe,   /* dynamic right-half camera swipe stick */
-    HaloTouchHide,        /* HIDE / SHOW toggle pill */
+    HaloTouchLookSwipe,   /* right-half trackpad swipe-to-look with trackball inertia */
+    HaloTouchHide,        /* visibility toggle button */
 };
 
 typedef struct {
     __unsafe_unretained UITouch *touch;
     HaloTouchRole role;
     int buttonIndex;
-    CGPoint origin;       /* dynamic center for MOVE or LOOK */
+    CGPoint origin;       /* dynamic center for MOVE stick */
     CGPoint point;        /* current touch position */
+    CGPoint prevPoint;    /* previous touch position for trackpad delta */
+    NSTimeInterval prevStamp;
+    double smoothSpeed;   /* EMA touch speed (pt/s) for smoothstep trackpad gain */
 } HaloTouchSlot;
 
 #define HALO_MAX_TOUCHES 16
@@ -235,6 +285,13 @@ static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat widt
     HaloTouchSlot _slots[HALO_MAX_TOUCHES];
     int _slotCount;
     uint32_t _lastButtonMask;
+
+    /* Trackball flick inertia (Portal 2 swipe-to-look physics) */
+    CADisplayLink *_trackballLink;
+    float _trackballVel[2];
+    BOOL _trackballActive;
+    NSTimeInterval _lastLookMoveAt;
+    CFTimeInterval _lastStepAt;
 
     /* Translucent flat-landscape wireframe layers (hidden in DS mode when HaloDSSkin is active) */
     CALayer *_wireRoot;
@@ -325,13 +382,56 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     _wireHideIcon.lineJoin = kCALineJoinRound;
     [_wireHide addSublayer:_wireHideIcon];
 
+    HaloDisplayLinkProxy *proxy = [HaloDisplayLinkProxy new];
+    proxy.target = self;
+    proxy.action = @selector(stepTrackball:);
+    _trackballLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(tick:)];
+    _trackballLink.paused = YES;
+    [_trackballLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reset)
                                                  name:UIApplicationWillResignActiveNotification object:nil];
     return self;
 }
 
 - (void)dealloc {
+    [_trackballLink invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)startTrackball {
+    _trackballActive = YES;
+    _lastStepAt = CACurrentMediaTime();
+    _trackballLink.paused = NO;
+}
+
+- (void)stopTrackball {
+    _trackballVel[0] = 0.0f;
+    _trackballVel[1] = 0.0f;
+    _trackballActive = NO;
+    _lastLookMoveAt = 0.0;
+    _trackballLink.paused = YES;
+}
+
+- (void)stepTrackball:(CADisplayLink *)link {
+    (void)link;
+    if (!_trackballActive || self.effectiveControlsHidden || [self hasActiveRole:HaloTouchLookSwipe]) {
+        [self stopTrackball];
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    double stepDt = _lastStepAt > 0.0 ? fmin(0.05, fmax(0.001, now - _lastStepAt)) : (1.0 / 60.0);
+    _lastStepAt = now;
+
+    float speed = hypotf(_trackballVel[0], _trackballVel[1]);
+    if (speed > kHaloTrackballStopVel) {
+        push_trackpad_look(_trackballVel[0] * (float)stepDt, _trackballVel[1] * (float)stepDt);
+        float decay = expf(-kHaloTrackballDecay * (float)stepDt);
+        _trackballVel[0] *= decay;
+        _trackballVel[1] *= decay;
+    } else {
+        [self stopTrackball];
+    }
 }
 
 - (BOOL)effectiveControlsHidden {
@@ -341,6 +441,7 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
 - (void)reset {
     _slotCount = 0;
     _lastButtonMask = 0;
+    [self stopTrackball];
     host_ios_touch_reset();
     [self applyStateAndTriggerHaptics:NO];
 }
@@ -676,6 +777,9 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     slot->buttonIndex = -1;
     slot->origin = p;
     slot->point = p;
+    slot->prevPoint = p;
+    slot->prevStamp = touch.timestamp;
+    slot->smoothSpeed = 0.0;
 
     /* HIDE / SHOW pill always responds when no hardware controller is connected */
     if (!self.hardwareConnected && CGRectContainsPoint(CGRectInset(g.hideRect, -10, -10), p)) {
@@ -786,9 +890,8 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
                 eval_stick(s->origin, self.geom.moveRingR, s->point, H_DEAD, H_FULL, &lx, &ly, &moveVis);
                 break;
             case HaloTouchLookSwipe:
-                lookHeld = YES;
-                lookOrigin = s->origin;
-                eval_stick(s->origin, self.geom.lookRingR, s->point, 0.06, 0.88, &rx, &ry, &lookVis);
+                /* Trackpad swipe-to-look emits direct relative mouse motion in touchesMoved + trackball coast;
+                   never show a floating look joystick or deflect the virtual right stick. */
                 break;
             default:
                 break;
@@ -869,7 +972,12 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     for (UITouch *t in touches) {
         if (_slotCount >= HALO_MAX_TOUCHES) break;
         CGPoint p = [t locationInView:self];
-        [self classifyTouch:t atPoint:p intoSlot:&_slots[_slotCount++]];
+        HaloTouchSlot *s = &_slots[_slotCount++];
+        [self classifyTouch:t atPoint:p intoSlot:s];
+        if (s->role == HaloTouchLookSwipe) {
+            /* Touching down brakes any active trackball flick cleanly on target. */
+            [self stopTrackball];
+        }
     }
     [self applyStateAndTriggerHaptics:YES];
 }
@@ -879,16 +987,39 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     for (UITouch *t in touches) {
         for (int i = 0; i < _slotCount; i++) {
             if (_slots[i].touch == t) {
+                HaloTouchSlot *s = &_slots[i];
                 CGPoint p = [t locationInView:self];
-                _slots[i].point = p;
-                if (_slots[i].role == HaloTouchLookSwipe) {
-                    CGFloat d = pt_dist(p, _slots[i].origin);
-                    CGFloat R = self.geom.lookRingR;
-                    if (d > R && d > 0.001) {
-                        _slots[i].origin = CGPointMake(p.x - (p.x - _slots[i].origin.x) * R / d,
-                                                       p.y - (p.y - _slots[i].origin.y) * R / d);
+                CGFloat dx = p.x - s->prevPoint.x;
+                CGFloat dy = p.y - s->prevPoint.y;
+                NSTimeInterval dt = t.timestamp - s->prevStamp;
+                s->point = p;
+                if (s->role == HaloTouchLookSwipe && !self.effectiveControlsHidden) {
+                    double inst = dt > 1e-4 ? hypot(dx, dy) / dt : 0.0;
+                    s->smoothSpeed = s->smoothSpeed > 0.0 ? (s->smoothSpeed * 0.65 + inst * 0.35) : inst;
+                    float g = kHaloTrackpadLookSpeed * halo_trackpad_gain(s->smoothSpeed);
+                    float mx = (float)dx * g;
+                    float my = (float)dy * g;
+                    push_trackpad_look(mx, my);
+
+                    double velDt = fmin(0.05, fmax(0.004, dt));
+                    float vx = mx / (float)velDt;
+                    float vy = my / (float)velDt;
+                    float mag = hypotf(vx, vy);
+                    if (mag > kHaloTrackballMaxVel) {
+                        vx *= kHaloTrackballMaxVel / mag;
+                        vy *= kHaloTrackballMaxVel / mag;
                     }
+                    if (_lastLookMoveAt == 0.0 || (t.timestamp - _lastLookMoveAt) > 0.06) {
+                        _trackballVel[0] = vx;
+                        _trackballVel[1] = vy;
+                    } else {
+                        _trackballVel[0] = _trackballVel[0] * 0.45f + vx * 0.55f;
+                        _trackballVel[1] = _trackballVel[1] * 0.45f + vy * 0.55f;
+                    }
+                    _lastLookMoveAt = t.timestamp;
                 }
+                s->prevPoint = p;
+                s->prevStamp = t.timestamp;
                 break;
             }
         }
@@ -905,6 +1036,14 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
                     CGPoint p = [t locationInView:self];
                     if (CGRectContainsPoint(CGRectInset(self.geom.hideRect, -12, -12), p)) {
                         toggleHide = YES;
+                    }
+                } else if (_slots[i].role == HaloTouchLookSwipe) {
+                    BOOL recentMove = !cancelled && !self.effectiveControlsHidden &&
+                                      _lastLookMoveAt > 0.0 && (t.timestamp - _lastLookMoveAt) <= 0.045;
+                    if (recentMove && hypotf(_trackballVel[0], _trackballVel[1]) >= kHaloTrackballMinLaunchVel) {
+                        [self startTrackball];
+                    } else {
+                        [self stopTrackball];
                     }
                 }
                 _slots[i] = _slots[--_slotCount];
@@ -1100,6 +1239,7 @@ void host_ios_scene_geometry_changed(void) {
 }
 
 void host_ios_touch_attach(SDL_Window *window) {
+    g_sdl_window_id = window ? SDL_GetWindowID(window) : 0;
     UIWindow *native = (__bridge UIWindow *)SDL_GetPointerProperty(
         SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
     if (!native) return;

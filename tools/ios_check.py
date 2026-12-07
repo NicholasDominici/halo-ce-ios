@@ -87,7 +87,7 @@ def check_ds_skin_and_touch() -> None:
     for required in ('@"LT"', '@"LB"', '@"RT"', '@"RB"', '@"BACK"', '@"START"', "createDropPath", "renderCircleButton", "renderDropButton", "renderPillButton"):
         if required not in skin_m:
             fail(f"Missing expected control/helper {required} in port/ios/host/HaloDSSkin.m")
-    for required in ('@"RT"', '@"LT"', '@"RB"', '@"LB"', '@"START"', '@"BACK"', "make_drop_path", "make_eye_icon_path"):
+    for required in ('@"RT"', '@"LT"', '@"RB"', '@"LB"', '@"START"', '@"BACK"', "make_drop_path", "make_eye_icon_path", "halo_trackpad_gain", "push_trackpad_look", "stepTrackball:"):
         if required not in touch_m:
             fail(f"Missing expected control/helper {required} in port/ios/host/host_touch.m")
     print("OK: HaloDSSkin.m and host_touch.m Switch-style Xbox control invariants verified")

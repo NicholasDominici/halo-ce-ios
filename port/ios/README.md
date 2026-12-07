@@ -161,7 +161,7 @@ in-app graphics settings menu are not implemented yet.
 ### Touch and controller input
 
 The on-screen gamepad mirrors the authentic Xbox controller layout:
-- **Left dynamic thumbstick** moves, and any empty area on the **right half** acts as a dynamic swipe camera stick.
+- **Left dynamic thumbstick** moves, and any empty area on the **right half** acts as a **trackpad swipe-to-look** surface (direct 1:1 relative camera deltas with smoothstep velocity acceleration `1.0x–2.4x`, trackball flick coasting with instant touch-down brake, and automatic zoom magnification scaling).
 - **D-pad** navigates menus and maps to the 4 directional arrows.
 - **Face diamond (`A`, `B`, `X`, `Y`)** in Xbox layout (A bottom, B right, X left, Y top), **sculpted teardrop shoulders (`LT`, `LB`, `RT`, `RB`)**, stick clicks (**`L3`**, **`R3`**), and capsule system pills (**`BACK`**, **`START`**).
 - The circular **eye icon** at top center hides/shows the touch controls. When a physical controller (Xbox, PlayStation DualSense, or MFi) connects, touch controls hide automatically and player one shares input cleanly.
