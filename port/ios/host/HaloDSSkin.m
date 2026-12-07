@@ -332,38 +332,6 @@ static void drawCenteredText(NSString *text, CGPoint center, CGFloat fontSize, U
     [text drawAtPoint:CGPointMake(center.x - sz.width * 0.5, center.y - sz.height * 0.5) withAttributes:attrs];
 }
 
-/* Clean eye / eye-slash icon for the circular center hide/show button (matches Switch gear button) */
-static void drawEyeGlyph(CGContextRef ctx, CGPoint c, CGFloat r, UIColor *fg, BOOL slashed) {
-    CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, c.x, c.y);
-    CGContextSetStrokeColorWithColor(ctx, fg.CGColor);
-    CGContextSetFillColorWithColor(ctx, fg.CGColor);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-
-    CGFloat w = r * 1.05;
-    CGFloat h = r * 0.72;
-    CGContextSetLineWidth(ctx, MAX(1.5, r * 0.16));
-    CGContextBeginPath(ctx);
-    CGContextMoveToPoint(ctx, -w, 0);
-    CGContextAddQuadCurveToPoint(ctx, 0, -h, w, 0);
-    CGContextAddQuadCurveToPoint(ctx, 0, h, -w, 0);
-    CGContextClosePath(ctx);
-    CGContextStrokePath(ctx);
-
-    CGFloat pr = r * 0.30;
-    CGContextFillEllipseInRect(ctx, CGRectMake(-pr, -pr, pr * 2.0, pr * 2.0));
-
-    if (slashed) {
-        CGContextSetLineWidth(ctx, MAX(1.8, r * 0.18));
-        CGContextBeginPath(ctx);
-        CGContextMoveToPoint(ctx, -r * 0.85, r * 0.72);
-        CGContextAddLineToPoint(ctx, r * 0.85, -r * 0.72);
-        CGContextStrokePath(ctx);
-    }
-    CGContextRestoreGState(ctx);
-}
-
 static void drawImageCover(UIImage *img, CGRect rect, CGBlendMode blend, CGFloat alpha) {
     if (!img || img.size.width <= 0 || img.size.height <= 0) return;
     CGFloat ir = img.size.width / img.size.height;
@@ -406,10 +374,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     UIImage *_btnIdle[12];
     UIImage *_btnDown[12];
 
-    CALayer *_hideLayer;
-    UIImage *_hideIdle;
-    UIImage *_hideHidden;
-
     CALayer *_dpadLayer;
     UIImage *_dpadSprites[16]; /* 4-bit direction mask */
 
@@ -430,7 +394,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     uint32_t _lastButtons;
     BOOL _lastMoveHeld;
     BOOL _lastLookHeld;
-    BOOL _lastHidden;
     BOOL _stateInitialized;
 }
 
@@ -485,9 +448,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
             _btnLayer[i] = [CALayer layer];
             [_controlsRoot addSublayer:_btnLayer[i]];
         }
-
-        _hideLayer = [CALayer layer];
-        [_root addSublayer:_hideLayer];
 
         [self loadCachedSkinPackAndRefresh];
     }
@@ -846,12 +806,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:0.65].CGColor);
         CGContextFillRect(ctx, CGRectMake(0, 0, w, 1.0));
 
-        /* 3. Recessed circular well for center visibility toggle button */
-        CGPoint hc = CGPointMake(CGRectGetMidX(_geom.hideRect) - ox, CGRectGetMidY(_geom.hideRect) - oy);
-        CGFloat hr = 17.0 * u;
-        CGContextSetFillColorWithColor(ctx, hColor(_pal.wellDark).CGColor);
-        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr - 2.5, hc.y + 1.0 - hr - 2.5, (hr + 2.5) * 2.0, (hr + 2.5) * 2.0));
-
         if (_geom.hideControls) return;
 
         /* 4. Recessed circular wells for ABXY & L3 / R3 */
@@ -1175,27 +1129,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     }];
 }
 
-- (UIImage *)renderHideButton:(CGFloat)r hiddenState:(BOOL)hiddenState {
-    CGFloat pad = 8.0;
-    CGSize sz = CGSizeMake((r + pad) * 2.0, (r + pad) * 2.0);
-    CGPoint c = CGPointMake(sz.width * 0.5, sz.height * 0.5);
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = _scale;
-    fmt.opaque = NO;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *rc) {
-        CGContextRef ctx = rc.CGContext;
-        CGFloat dy = hiddenState ? 1.2 : 0.0;
-        CGPoint cc = CGPointMake(c.x, c.y + dy);
-        CGContextSetFillColorWithColor(ctx, hColor(hiddenState ? _pal.capPressedTop : _pal.gearBg).CGColor);
-        CGContextFillEllipseInRect(ctx, CGRectMake(cc.x - r, cc.y - r, r * 2.0, r * 2.0));
-        CGContextSetStrokeColorWithColor(ctx, hColor(_pal.capBorder).CGColor);
-        CGContextSetLineWidth(ctx, 1.2);
-        CGContextStrokeEllipseInRect(ctx, CGRectMake(cc.x - r, cc.y - r, r * 2.0, r * 2.0));
-        drawEyeGlyph(ctx, cc, r * 0.54, hColor(_pal.gearFg), hiddenState);
-    }];
-}
-
 - (UIImage *)renderDpadMask:(uint32_t)dmask {
     CGFloat R = _geom.dpadR, armW = _geom.dpadArmW, u = _geom.unit;
     CGFloat pad = 12.0;
@@ -1326,12 +1259,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     _btnDown[HALO_DS_START] = [self renderPillButton:_geom.startRect.size label:@"START" fontSize:11.0 * u down:YES];
     [self placeSpriteLayer:_btnLayer[HALO_DS_START] image:_btnIdle[HALO_DS_START] center:CGPointMake(CGRectGetMidX(_geom.startRect), CGRectGetMidY(_geom.startRect))];
 
-    /* Circular visibility toggle button (eye icon, matching Switch gear button) */
-    _hideIdle = [self renderHideButton:17.0 * u hiddenState:NO];
-    _hideHidden = [self renderHideButton:17.0 * u hiddenState:YES];
-    [self placeSpriteLayer:_hideLayer image:(_geom.hideControls ? _hideHidden : _hideIdle)
-                    center:CGPointMake(CGRectGetMidX(_geom.hideRect), CGRectGetMidY(_geom.hideRect))];
-
     /* Sculpted cross D-pad */
     _dpadSprites[0] = [self renderDpadMask:0];
     [self placeSpriteLayer:_dpadLayer image:_dpadSprites[0] center:_geom.dpadCenter];
@@ -1396,10 +1323,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     [CATransaction setDisableActions:YES];
 
     _controlsRoot.hidden = controlsHidden;
-    if (!_stateInitialized || controlsHidden != _lastHidden) {
-        UIImage *img = controlsHidden ? _hideHidden : _hideIdle;
-        if (img) _hideLayer.contents = (__bridge id)img.CGImage;
-    }
 
     for (int i = 0; i < 12; i++) {
         BOOL down = ((buttonMask >> i) & 1u) != 0;
@@ -1463,7 +1386,6 @@ static BOOL geomNearlyEqual(HaloDSSkinGeometry a, HaloDSSkinGeometry b) {
     _lastButtons = buttonMask;
     _lastMoveHeld = moveHeld;
     _lastLookHeld = lookHeld;
-    _lastHidden = controlsHidden;
     _stateInitialized = YES;
     [CATransaction commit];
 }

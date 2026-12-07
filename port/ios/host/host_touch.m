@@ -175,11 +175,10 @@ static const CGFloat
     H_BMP_R       = 24.0,   /* LB/RB teardrop radius */
     H_CLICK_X     = 106.0,  /* L3/R3 center from outer edge */
     H_CLICK_R     = 17.0,   /* L3/R3 button radius */
-    H_PILL_DX     = 58.0,   /* BACK / START horizontal offset from midline */
+    H_PILL_DX     = 38.0,   /* BACK / START horizontal offset from midline */
     H_PILL_Y      = 24.0,   /* top system pills center Y from top */
     H_PILL_W      = 58.0,   /* BACK / START capsule width */
-    H_PILL_H      = 28.0,   /* BACK / START capsule height */
-    H_HIDE_R      = 17.0;   /* center circular visibility toggle radius */
+    H_PILL_H      = 28.0;   /* BACK / START capsule height */
 
 /* ---------- Multi-touch unified tracker + flat wireframe / DS skin renderer */
 
@@ -190,7 +189,6 @@ typedef NS_ENUM(NSInteger, HaloTouchRole) {
     HaloTouchDpad,        /* 8-way D-pad (12..15) */
     HaloTouchMoveStick,   /* dynamic left analog stick */
     HaloTouchLookSwipe,   /* right-half trackpad swipe-to-look with trackball inertia */
-    HaloTouchHide,        /* visibility toggle button */
 };
 
 typedef struct {
@@ -221,22 +219,6 @@ static CGPathRef make_drop_path(CGPoint c, CGFloat r, CGFloat tipAngle, CGFloat 
     CGPathAddArcToPoint(p, NULL, tip.x, tip.y, p1.x, p1.y, round);
     CGPathAddArc(p, NULL, c.x, c.y, r, tipAngle + th, tipAngle - th + 2.0 * M_PI, false);
     CGPathCloseSubpath(p);
-    return p;
-}
-
-static CGPathRef make_eye_icon_path(CGPoint c, CGFloat r, BOOL slashed) {
-    CGMutablePathRef p = CGPathCreateMutable();
-    CGFloat w = r * 1.05, h = r * 0.72;
-    CGPathMoveToPoint(p, NULL, c.x - w, c.y);
-    CGPathAddQuadCurveToPoint(p, NULL, c.x, c.y - h, c.x + w, c.y);
-    CGPathAddQuadCurveToPoint(p, NULL, c.x, c.y + h, c.x - w, c.y);
-    CGPathCloseSubpath(p);
-    CGFloat pr = r * 0.28;
-    CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x - pr, c.y - pr, pr * 2.0, pr * 2.0));
-    if (slashed) {
-        CGPathMoveToPoint(p, NULL, c.x - r * 0.85, c.y + r * 0.72);
-        CGPathAddLineToPoint(p, NULL, c.x + r * 0.85, c.y - r * 0.72);
-    }
     return p;
 }
 
@@ -275,7 +257,6 @@ static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat widt
 @property (nonatomic) HaloDuoLayout duoLayout;
 @property (nonatomic) BOOL foldedCover;
 @property (nonatomic) HaloDSSkinGeometry geom;
-@property (nonatomic) BOOL userHidden;
 @property (nonatomic) BOOL hardwareConnected;
 - (void)arrangeLayout:(HaloDuoLayout)layout folded:(BOOL)folded;
 - (void)setHardwareControllerConnected:(BOOL)connected;
@@ -298,8 +279,6 @@ static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat widt
     CALayer *_wireControls;
     CAShapeLayer *_wireBtn[HALO_DS_COUNT];
     CATextLayer *_wireLbl[12];
-    CAShapeLayer *_wireHide;
-    CAShapeLayer *_wireHideIcon;
     CAShapeLayer *_wireMoveRing;
     CAShapeLayer *_wireMoveKnob;
     CAShapeLayer *_wireLookRing;
@@ -373,14 +352,6 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
         _wireBtn[i] = make_wire_shape(_wireControls);
         if (i < 12) _wireLbl[i] = make_wire_text(_wireBtn[i], names[i]);
     }
-    _wireHide = make_wire_shape(_wireRoot);
-    _wireHideIcon = [CAShapeLayer layer];
-    _wireHideIcon.fillColor = nil;
-    _wireHideIcon.strokeColor = w_text.CGColor;
-    _wireHideIcon.lineWidth = 1.6;
-    _wireHideIcon.lineCap = kCALineCapRound;
-    _wireHideIcon.lineJoin = kCALineJoinRound;
-    [_wireHide addSublayer:_wireHideIcon];
 
     HaloDisplayLinkProxy *proxy = [HaloDisplayLinkProxy new];
     proxy.target = self;
@@ -435,7 +406,7 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
 }
 
 - (BOOL)effectiveControlsHidden {
-    return self.userHidden || self.hardwareConnected;
+    return self.hardwareConnected;
 }
 
 - (void)reset {
@@ -443,12 +414,6 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     _lastButtonMask = 0;
     [self stopTrackball];
     host_ios_touch_reset();
-    [self applyStateAndTriggerHaptics:NO];
-}
-
-- (void)toggleControls {
-    [self reset];
-    self.userHidden = !self.userHidden;
     [self applyStateAndTriggerHaptics:NO];
 }
 
@@ -539,12 +504,10 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     g.rsR      = H_CLICK_R * u;
     g.rsCenter = CGPointMake(maxX - clickOff, trigY);
 
-    /* Center system pills (BACK / eye toggle / START — exact alignment with DmGamepad's − / Gear / +) */
+    /* Center system pills (BACK / START) */
     CGFloat pillW = H_PILL_W * u, pillH = H_PILL_H * u;
-    CGFloat hideD = H_HIDE_R * 2.0 * u;
     CGFloat pillY = minY + MAX(H_PILL_Y * u, layout.separated ? 14.0 : 0.0);
     g.backRect  = CGRectMake(midX - H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
-    g.hideRect  = CGRectMake(midX - hideD * 0.5,                 pillY - hideD * 0.5, hideD, hideD);
     g.startRect = CGRectMake(midX + H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
 
     g.hideControls = self.effectiveControlsHidden;
@@ -606,12 +569,6 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     place_wire_label(_wireLbl[HALO_DS_LS], g.lsCenter, 12.5 * u, g.lsR * 2.2);
     set_shape_path(_wireBtn[HALO_DS_RS], make_circle_path(g.rsCenter, g.rsR));
     place_wire_label(_wireLbl[HALO_DS_RS], g.rsCenter, 12.5 * u, g.rsR * 2.2);
-
-    /* Circular center visibility toggle button (eye icon, matching Switch gear button) */
-    CGPoint hc = CGPointMake(CGRectGetMidX(g.hideRect), CGRectGetMidY(g.hideRect));
-    CGFloat hr = g.hideRect.size.width * 0.5;
-    set_shape_path(_wireHide, make_circle_path(hc, hr));
-    set_shape_path(_wireHideIcon, make_eye_icon_path(hc, hr * 0.52, self.userHidden));
 
     /* 4-way D-pad arms */
     static const struct { int idx; CGFloat angle; } arms[4] = {
@@ -676,9 +633,6 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
         return CGRectContainsPoint(self.geom.deckRect, point);
     }
     if (self.hardwareConnected) return NO;
-    if (self.userHidden) {
-        return CGRectContainsPoint(CGRectInset(self.geom.hideRect, -12, -12), point);
-    }
     return CGRectContainsPoint(self.bounds, point);
 }
 
@@ -781,11 +735,6 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     slot->prevStamp = touch.timestamp;
     slot->smoothSpeed = 0.0;
 
-    /* HIDE / SHOW pill always responds when no hardware controller is connected */
-    if (!self.hardwareConnected && CGRectContainsPoint(CGRectInset(g.hideRect, -10, -10), p)) {
-        slot->role = HaloTouchHide;
-        return;
-    }
     if (self.effectiveControlsHidden) return;
 
     /* System pills: START / BACK */
@@ -941,12 +890,6 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         _wireControls.hidden = hidden;
-        _wireHide.hidden = self.hardwareConnected;
-        CGPoint hc = CGPointMake(CGRectGetMidX(self.geom.hideRect), CGRectGetMidY(self.geom.hideRect));
-        CGFloat hr = self.geom.hideRect.size.width * 0.5;
-        if (hr > 0.5) {
-            set_shape_path(_wireHideIcon, make_eye_icon_path(hc, hr * 0.52, self.userHidden));
-        }
         for (int i = 0; i < HALO_DS_COUNT; i++) {
             BOOL on = ((mask >> i) & 1u) != 0;
             _wireBtn[i].fillColor = (on ? w_on : w_idle).CGColor;
@@ -1028,16 +971,10 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
 }
 
 - (void)removeTouches:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
-    BOOL toggleHide = NO;
     for (UITouch *t in touches) {
         for (int i = 0; i < _slotCount; i++) {
             if (_slots[i].touch == t) {
-                if (!cancelled && _slots[i].role == HaloTouchHide) {
-                    CGPoint p = [t locationInView:self];
-                    if (CGRectContainsPoint(CGRectInset(self.geom.hideRect, -12, -12), p)) {
-                        toggleHide = YES;
-                    }
-                } else if (_slots[i].role == HaloTouchLookSwipe) {
+                if (_slots[i].role == HaloTouchLookSwipe) {
                     BOOL recentMove = !cancelled && !self.effectiveControlsHidden &&
                                       _lastLookMoveAt > 0.0 && (t.timestamp - _lastLookMoveAt) <= 0.045;
                     if (recentMove && hypotf(_trackballVel[0], _trackballVel[1]) >= kHaloTrackballMinLaunchVel) {
@@ -1051,12 +988,7 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
             }
         }
     }
-    if (toggleHide) {
-        [self.haptics impactOccurredWithIntensity:0.5];
-        [self toggleControls];
-    } else {
-        [self applyStateAndTriggerHaptics:NO];
-    }
+    [self applyStateAndTriggerHaptics:NO];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {

@@ -43,7 +43,6 @@ typedef struct {
     CGPoint rsCenter; CGFloat rsR;
     CGRect startRect;
     CGRect backRect;
-    CGRect hideRect;
     BOOL hideControls;
 } HaloDSSkinGeometry;
 

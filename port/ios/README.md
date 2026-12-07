@@ -164,7 +164,7 @@ The on-screen gamepad mirrors the authentic Xbox controller layout:
 - **Left dynamic thumbstick** moves, and any empty area on the **right half** acts as a **trackpad swipe-to-look** surface (direct 1:1 relative camera deltas with smoothstep velocity acceleration `1.0x–2.4x`, trackball flick coasting with instant touch-down brake, and automatic zoom magnification scaling).
 - **D-pad** navigates menus and maps to the 4 directional arrows.
 - **Face diamond (`A`, `B`, `X`, `Y`)** in Xbox layout (A bottom, B right, X left, Y top), **sculpted teardrop shoulders (`LT`, `LB`, `RT`, `RB`)**, stick clicks (**`L3`**, **`R3`**), and capsule system pills (**`BACK`**, **`START`**).
-- The circular **eye icon** at top center hides/shows the touch controls. When a physical controller (Xbox, PlayStation DualSense, or MFi) connects, touch controls hide automatically and player one shares input cleanly.
+- When a physical controller (Xbox, PlayStation DualSense, or MFi) connects, touch controls hide automatically and player one shares input cleanly.
 - On **iPhone Duo**, half-folded clamshell and portrait DS Mode splits gameplay cleanly onto the upper display and renders a dedicated lower controller deck with the UNSC Eagle emblem. On the folded cover display, the app locks to landscape and scales the left stick down by 15% for comfortable thumb reach.
 
 Developer console messages, frame counters, profiling text and the menu's build label are omitted
