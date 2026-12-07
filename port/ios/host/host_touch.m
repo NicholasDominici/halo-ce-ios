@@ -104,6 +104,10 @@ static const CGFloat
     H_PAD_Y       = 96.0,   /* stick & ABXY center from bottom */
     H_STICK_R     = 90.0,   /* +17% enlarged left stick radius */
     H_KNOB_R      = 35.0,   /* +17% enlarged left stick knob radius */
+    H_FOLDED_STICK_SCALE = 0.85,
+    H_FOLDED_STICK_X     = 82.5,
+    H_FOLDED_PAD_Y       = 82.5,
+    H_FOLDED_LOW_X       = 221.0,
     H_STICK_GRAB  = 1.55,   /* generous grab radius around left stick */
     H_STICK_DRIFT = 0.65,   /* dynamic left stick max center shift from home */
     H_FULL        = 0.78,   /* full tilt fraction of ring radius */
@@ -117,13 +121,18 @@ static const CGFloat
     H_DPAD_GRAB   = 1.25,   /* D-pad grab radius multiplier */
     H_LOOK_R      = 64.0,   /* dynamic right-half swipe camera stick radius */
     H_LOOK_KNOB_R = 24.0,   /* floating right-half reticle knob radius */
-    H_SHLD_X      = 46.0,   /* trigger/bumper center from outer edge */
-    H_TRIG_Y      = 40.0,   /* trigger center from top */
-    H_BMP_Y       = 108.0,  /* bumper center from top */
-    H_CLICK_X     = 112.0,  /* L3/R3 center from outer edge */
+    H_SHLD_X      = 44.0,   /* teardrop trigger/bumper center from outer edge */
+    H_TRIG_Y      = 40.0,   /* LT/RT center from top */
+    H_TRIG_R      = 26.0,   /* LT/RT teardrop radius */
+    H_BMP_Y       = 108.0,  /* LB/RB center from top */
+    H_BMP_R       = 24.0,   /* LB/RB teardrop radius */
+    H_CLICK_X     = 106.0,  /* L3/R3 center from outer edge */
     H_CLICK_R     = 17.0,   /* L3/R3 button radius */
-    H_PILL_DX     = 58.0,   /* BACK / PAUSE horizontal offset from midline */
-    H_PILL_Y      = 24.0;   /* top system pills center Y from top */
+    H_PILL_DX     = 58.0,   /* BACK / START horizontal offset from midline */
+    H_PILL_Y      = 24.0,   /* top system pills center Y from top */
+    H_PILL_W      = 58.0,   /* BACK / START capsule width */
+    H_PILL_H      = 28.0,   /* BACK / START capsule height */
+    H_HIDE_R      = 17.0;   /* center circular visibility toggle radius */
 
 /* ---------- Multi-touch unified tracker + flat wireframe / DS skin renderer */
 
@@ -149,6 +158,36 @@ typedef struct {
 
 static CGPathRef make_circle_path(CGPoint c, CGFloat r) {
     return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL);
+}
+
+static CGPathRef make_drop_path(CGPoint c, CGFloat r, CGFloat tipAngle, CGFloat round) {
+    CGFloat d = r * 1.45;
+    CGFloat th = acos(r / d);
+    CGPoint tip = CGPointMake(c.x + d * cos(tipAngle), c.y + d * sin(tipAngle));
+    CGPoint p1 = CGPointMake(c.x + r * cos(tipAngle + th), c.y + r * sin(tipAngle + th));
+    CGPoint p2 = CGPointMake(c.x + r * cos(tipAngle - th), c.y + r * sin(tipAngle - th));
+    CGMutablePathRef p = CGPathCreateMutable();
+    CGPathMoveToPoint(p, NULL, p2.x, p2.y);
+    CGPathAddArcToPoint(p, NULL, tip.x, tip.y, p1.x, p1.y, round);
+    CGPathAddArc(p, NULL, c.x, c.y, r, tipAngle + th, tipAngle - th + 2.0 * M_PI, false);
+    CGPathCloseSubpath(p);
+    return p;
+}
+
+static CGPathRef make_eye_icon_path(CGPoint c, CGFloat r, BOOL slashed) {
+    CGMutablePathRef p = CGPathCreateMutable();
+    CGFloat w = r * 1.05, h = r * 0.72;
+    CGPathMoveToPoint(p, NULL, c.x - w, c.y);
+    CGPathAddQuadCurveToPoint(p, NULL, c.x, c.y - h, c.x + w, c.y);
+    CGPathAddQuadCurveToPoint(p, NULL, c.x, c.y + h, c.x - w, c.y);
+    CGPathCloseSubpath(p);
+    CGFloat pr = r * 0.28;
+    CGPathAddEllipseInRect(p, NULL, CGRectMake(c.x - pr, c.y - pr, pr * 2.0, pr * 2.0));
+    if (slashed) {
+        CGPathMoveToPoint(p, NULL, c.x - r * 0.85, c.y + r * 0.72);
+        CGPathAddLineToPoint(p, NULL, c.x + r * 0.85, c.y - r * 0.72);
+    }
+    return p;
 }
 
 static CGPathRef make_dpad_arm_path(CGPoint c, CGFloat R, CGFloat w, CGFloat inR, CGFloat angle, CGFloat round) {
@@ -184,10 +223,11 @@ static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat widt
 @property (nonatomic, strong) HaloDSSkin *dsSkin;
 @property (nonatomic, strong) UIImpactFeedbackGenerator *haptics;
 @property (nonatomic) HaloDuoLayout duoLayout;
+@property (nonatomic) BOOL foldedCover;
 @property (nonatomic) HaloDSSkinGeometry geom;
 @property (nonatomic) BOOL userHidden;
 @property (nonatomic) BOOL hardwareConnected;
-- (void)arrangeLayout:(HaloDuoLayout)layout;
+- (void)arrangeLayout:(HaloDuoLayout)layout folded:(BOOL)folded;
 - (void)setHardwareControllerConnected:(BOOL)connected;
 @end
 
@@ -202,7 +242,7 @@ static void place_wire_label(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat widt
     CAShapeLayer *_wireBtn[HALO_DS_COUNT];
     CATextLayer *_wireLbl[12];
     CAShapeLayer *_wireHide;
-    CATextLayer *_wireHideLbl;
+    CAShapeLayer *_wireHideIcon;
     CAShapeLayer *_wireMoveRing;
     CAShapeLayer *_wireMoveKnob;
     CAShapeLayer *_wireLookRing;
@@ -269,15 +309,21 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
 
     static NSString *const names[12] = {
         @"A", @"B", @"X", @"Y",
-        @"FIRE", @"GREN", @"LIGHT", @"SWAP",
-        @"L3", @"R3", @"PAUSE", @"BACK"
+        @"RT", @"LT", @"RB", @"LB",
+        @"L3", @"R3", @"START", @"BACK"
     };
     for (int i = 0; i < HALO_DS_COUNT; i++) {
         _wireBtn[i] = make_wire_shape(_wireControls);
         if (i < 12) _wireLbl[i] = make_wire_text(_wireBtn[i], names[i]);
     }
     _wireHide = make_wire_shape(_wireRoot);
-    _wireHideLbl = make_wire_text(_wireHide, @"HIDE");
+    _wireHideIcon = [CAShapeLayer layer];
+    _wireHideIcon.fillColor = nil;
+    _wireHideIcon.strokeColor = w_text.CGColor;
+    _wireHideIcon.lineWidth = 1.6;
+    _wireHideIcon.lineCap = kCALineCapRound;
+    _wireHideIcon.lineJoin = kCALineJoinRound;
+    [_wireHide addSublayer:_wireHideIcon];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reset)
                                                  name:UIApplicationWillResignActiveNotification object:nil];
@@ -347,16 +393,22 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     g.deckRect = CGRectMake(b.origin.x, deckTop, b.size.width, CGRectGetMaxY(b) - deckTop);
     g.controlsRect = layout.controls;
 
-    /* Left thumb cluster: unified enlarged (+17%) MOVE stick + D-pad */
-    g.moveRingR  = H_STICK_R * u;
-    g.moveKnobR  = H_KNOB_R * u;
-    g.moveCenter = CGPointMake(minX + H_STICK_X * u, maxY - H_PAD_Y * u);
+    /* Left thumb cluster: unified enlarged (+17%) left stick + D-pad (15% smaller when folded on Duo cover) */
+    BOOL folded = self.foldedCover && !layout.separated;
+    CGFloat stickScale = folded ? H_FOLDED_STICK_SCALE : 1.0;
+    CGFloat stickX = folded ? H_FOLDED_STICK_X : H_STICK_X;
+    CGFloat padY   = folded ? H_FOLDED_PAD_Y : H_PAD_Y;
+    CGFloat lowX   = folded ? H_FOLDED_LOW_X : H_LOW_X;
+
+    g.moveRingR  = H_STICK_R * stickScale * u;
+    g.moveKnobR  = H_KNOB_R * stickScale * u;
+    g.moveCenter = CGPointMake(minX + stickX * u, maxY - padY * u);
 
     g.dpadR      = H_DPAD_R * u;
     g.dpadArmW   = H_DPAD_ARM_W * u;
-    g.dpadCenter = CGPointMake(minX + H_LOW_X * u, maxY - H_LOW_Y * u);
+    g.dpadCenter = CGPointMake(minX + lowX * u, maxY - H_LOW_Y * u);
 
-    /* Right thumb cluster: unified ABXY diamond mirroring left stick + floating LOOK reticle */
+    /* Right thumb cluster: unified ABXY diamond mirroring left stick + floating right-half look reticle */
     g.faceGap    = H_FACE_GAP * u;
     g.faceR      = H_FACE_R * u;
     g.faceCenter = CGPointMake(maxX - H_FACE_X * u, maxY - H_PAD_Y * u);
@@ -365,30 +417,34 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     g.lookKnobR  = H_LOOK_KNOB_R * u;
     g.lookCenter = CGPointMake(midX + safe.size.width * 0.22, CGRectGetMidY(safe));
 
-    /* Top tactical shoulder row (exact center alignment with DmGamepad's ZL/L/L3 & ZR/R/R3) */
-    CGFloat trigW = 76.0 * u, trigH = 40.0 * u;
-    CGFloat bmpW  = 74.0 * u, bmpH  = 34.0 * u;
-    CGFloat trigY = minY + H_TRIG_Y * u;
-    CGFloat bmpY  = minY + H_BMP_Y * u;
-    CGFloat shldL = minX + H_SHLD_X * u;
-    CGFloat shldR = maxX - H_SHLD_X * u;
+    /* Sculpted teardrop shoulders + stick clicks (exact alignment with DmGamepad's ZL/L/L3 & ZR/R/R3) */
+    CGFloat edge = layout.separated ? 22.0 : 0.0;
+    CGFloat shldOff = MAX(H_SHLD_X * u, edge);
+    CGFloat trigY = minY + MAX(H_TRIG_Y * u, edge);
+    CGFloat bmpY  = minY + MAX(H_BMP_Y * u, edge);
+    CGFloat clickOff = MAX(H_CLICK_X * u, edge);
 
-    g.grenadeRect  = CGRectMake(shldL - trigW * 0.5, trigY - trigH * 0.5, trigW, trigH);
-    g.swapGRect    = CGRectMake(shldL - bmpW * 0.5,  bmpY  - bmpH  * 0.5, bmpW,  bmpH);
-    g.crouchR      = H_CLICK_R * u;
-    g.crouchCenter = CGPointMake(minX + H_CLICK_X * u, trigY);
+    g.ltR      = H_TRIG_R * u;
+    g.ltCenter = CGPointMake(minX + shldOff, trigY);
+    g.lbR      = H_BMP_R * u;
+    g.lbCenter = CGPointMake(minX + shldOff, bmpY);
+    g.lsR      = H_CLICK_R * u;
+    g.lsCenter = CGPointMake(minX + clickOff, trigY);
 
-    g.fireRect     = CGRectMake(shldR - trigW * 0.5, trigY - trigH * 0.5, trigW, trigH);
-    g.lightRect    = CGRectMake(shldR - bmpW * 0.5,  bmpY  - bmpH  * 0.5, bmpW,  bmpH);
-    g.zoomR        = H_CLICK_R * u;
-    g.zoomCenter   = CGPointMake(maxX - H_CLICK_X * u, trigY);
+    g.rtR      = H_TRIG_R * u;
+    g.rtCenter = CGPointMake(maxX - shldOff, trigY);
+    g.rbR      = H_BMP_R * u;
+    g.rbCenter = CGPointMake(maxX - shldOff, bmpY);
+    g.rsR      = H_CLICK_R * u;
+    g.rsCenter = CGPointMake(maxX - clickOff, trigY);
 
-    /* Center system pills (exact center alignment with DmGamepad's − / Gear / +) */
-    CGFloat pillW = 56.0 * u, pillH = 28.0 * u, hideW = 48.0 * u, hideH = 26.0 * u;
-    CGFloat pillY = minY + H_PILL_Y * u;
+    /* Center system pills (BACK / eye toggle / START — exact alignment with DmGamepad's − / Gear / +) */
+    CGFloat pillW = H_PILL_W * u, pillH = H_PILL_H * u;
+    CGFloat hideD = H_HIDE_R * 2.0 * u;
+    CGFloat pillY = minY + MAX(H_PILL_Y * u, layout.separated ? 14.0 : 0.0);
     g.backRect  = CGRectMake(midX - H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
-    g.hideRect  = CGRectMake(midX - hideW * 0.5,                 pillY - hideH * 0.5, hideW, hideH);
-    g.pauseRect = CGRectMake(midX + H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
+    g.hideRect  = CGRectMake(midX - hideD * 0.5,                 pillY - hideD * 0.5, hideD, hideD);
+    g.startRect = CGRectMake(midX + H_PILL_DX * u - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
 
     g.hideControls = self.effectiveControlsHidden;
     return g;
@@ -407,7 +463,6 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     }
 
     for (int i = 0; i < 12; i++) _wireLbl[i].contentsScale = scale;
-    _wireHideLbl.contentsScale = scale;
 
     /* Xbox ABXY face buttons */
     CGPoint fPos[4] = {
@@ -421,27 +476,41 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
         place_wire_label(_wireLbl[i], fPos[i], 20 * u, g.faceR * 2);
     }
 
-    /* Triggers, bumpers, system pills */
-    CGRect pills[6] = { g.fireRect, g.grenadeRect, g.lightRect, g.swapGRect, g.pauseRect, g.backRect };
-    int pIdx[6] = { HALO_DS_FIRE, HALO_DS_GRENADE, HALO_DS_LIGHT, HALO_DS_SWAP_G, HALO_DS_PAUSE, HALO_DS_BACK };
-    for (int i = 0; i < 6; i++) {
+    /* Sculpted teardrop shoulders: LT / LB / RT / RB */
+    set_shape_path(_wireBtn[HALO_DS_LT], make_drop_path(g.ltCenter, g.ltR, -3.0 * M_PI_4, 4.0 * u));
+    place_wire_label(_wireLbl[HALO_DS_LT], g.ltCenter, 14.5 * u, g.ltR * 2.2);
+
+    set_shape_path(_wireBtn[HALO_DS_LB], make_drop_path(g.lbCenter, g.lbR, -3.0 * M_PI_4, 4.0 * u));
+    place_wire_label(_wireLbl[HALO_DS_LB], g.lbCenter, 14.5 * u, g.lbR * 2.2);
+
+    set_shape_path(_wireBtn[HALO_DS_RT], make_drop_path(g.rtCenter, g.rtR, -M_PI_4, 4.0 * u));
+    place_wire_label(_wireLbl[HALO_DS_RT], g.rtCenter, 14.5 * u, g.rtR * 2.2);
+
+    set_shape_path(_wireBtn[HALO_DS_RB], make_drop_path(g.rbCenter, g.rbR, -M_PI_4, 4.0 * u));
+    place_wire_label(_wireLbl[HALO_DS_RB], g.rbCenter, 14.5 * u, g.rbR * 2.2);
+
+    /* System capsule pills: BACK / START */
+    CGRect pills[2] = { g.startRect, g.backRect };
+    int pIdx[2] = { HALO_DS_START, HALO_DS_BACK };
+    for (int i = 0; i < 2; i++) {
         CGRect rc = pills[i];
         int b = pIdx[i];
         CGFloat cr = rc.size.height * 0.5;
         set_shape_path(_wireBtn[b], CGPathCreateWithRoundedRect(rc, cr, cr, NULL));
-        place_wire_label(_wireLbl[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 12.5 * u, rc.size.width);
+        place_wire_label(_wireLbl[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 11.0 * u, rc.size.width);
     }
 
     /* L3 / R3 */
-    set_shape_path(_wireBtn[HALO_DS_CROUCH], make_circle_path(g.crouchCenter, g.crouchR));
-    place_wire_label(_wireLbl[HALO_DS_CROUCH], g.crouchCenter, 12.5 * u, g.crouchR * 2.2);
-    set_shape_path(_wireBtn[HALO_DS_ZOOM], make_circle_path(g.zoomCenter, g.zoomR));
-    place_wire_label(_wireLbl[HALO_DS_ZOOM], g.zoomCenter, 12.5 * u, g.zoomR * 2.2);
+    set_shape_path(_wireBtn[HALO_DS_LS], make_circle_path(g.lsCenter, g.lsR));
+    place_wire_label(_wireLbl[HALO_DS_LS], g.lsCenter, 12.5 * u, g.lsR * 2.2);
+    set_shape_path(_wireBtn[HALO_DS_RS], make_circle_path(g.rsCenter, g.rsR));
+    place_wire_label(_wireLbl[HALO_DS_RS], g.rsCenter, 12.5 * u, g.rsR * 2.2);
 
-    /* HIDE / SHOW */
-    CGFloat hcr = g.hideRect.size.height * 0.5;
-    set_shape_path(_wireHide, CGPathCreateWithRoundedRect(g.hideRect, hcr, hcr, NULL));
-    place_wire_label(_wireHideLbl, CGPointMake(CGRectGetMidX(g.hideRect), CGRectGetMidY(g.hideRect)), 10.5 * u, g.hideRect.size.width);
+    /* Circular center visibility toggle button (eye icon, matching Switch gear button) */
+    CGPoint hc = CGPointMake(CGRectGetMidX(g.hideRect), CGRectGetMidY(g.hideRect));
+    CGFloat hr = g.hideRect.size.width * 0.5;
+    set_shape_path(_wireHide, make_circle_path(hc, hr));
+    set_shape_path(_wireHideIcon, make_eye_icon_path(hc, hr * 0.52, self.userHidden));
 
     /* 4-way D-pad arms */
     static const struct { int idx; CGFloat angle; } arms[4] = {
@@ -470,9 +539,10 @@ static CATextLayer *make_wire_text(CALayer *parent, NSString *text) {
     [CATransaction commit];
 }
 
-- (void)arrangeLayout:(HaloDuoLayout)layout {
+- (void)arrangeLayout:(HaloDuoLayout)layout folded:(BOOL)folded {
     BOOL wasSeparated = self.duoLayout.separated;
     self.duoLayout = layout;
+    self.foldedCover = folded;
     if (wasSeparated != layout.separated) [self reset];
     [self setNeedsLayout];
     [self layoutIfNeeded];
@@ -614,26 +684,41 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     }
     if (self.effectiveControlsHidden) return;
 
-    /* Rectangular pills & triggers/bumpers */
-    CGRect rects[6] = { g.fireRect, g.grenadeRect, g.lightRect, g.swapGRect, g.pauseRect, g.backRect };
-    int ids[6] = { HALO_DS_FIRE, HALO_DS_GRENADE, HALO_DS_LIGHT, HALO_DS_SWAP_G, HALO_DS_PAUSE, HALO_DS_BACK };
-    for (int i = 0; i < 6; i++) {
-        if (CGRectContainsPoint(CGRectInset(rects[i], -8, -8), p)) {
+    /* System pills: START / BACK */
+    CGRect pills[2] = { g.startRect, g.backRect };
+    int pIds[2] = { HALO_DS_START, HALO_DS_BACK };
+    for (int i = 0; i < 2; i++) {
+        if (CGRectContainsPoint(CGRectInset(pills[i], -8, -8), p)) {
             slot->role = HaloTouchButton;
-            slot->buttonIndex = ids[i];
+            slot->buttonIndex = pIds[i];
+            return;
+        }
+    }
+
+    /* Sculpted teardrop triggers & bumpers: LT / LB / RT / RB */
+    const struct { CGPoint c; CGFloat r; int idx; } drops[4] = {
+        { g.ltCenter, g.ltR, HALO_DS_LT },
+        { g.lbCenter, g.lbR, HALO_DS_LB },
+        { g.rtCenter, g.rtR, HALO_DS_RT },
+        { g.rbCenter, g.rbR, HALO_DS_RB },
+    };
+    for (int i = 0; i < 4; i++) {
+        if (pt_dist(p, drops[i].c) <= MAX(drops[i].r * 1.45, 24.0)) {
+            slot->role = HaloTouchButton;
+            slot->buttonIndex = drops[i].idx;
             return;
         }
     }
 
     /* Circular L3 / R3 buttons */
-    if (pt_dist(p, g.crouchCenter) <= MAX(g.crouchR * 1.4, 22.0)) {
+    if (pt_dist(p, g.lsCenter) <= MAX(g.lsR * 1.4, 22.0)) {
         slot->role = HaloTouchButton;
-        slot->buttonIndex = HALO_DS_CROUCH;
+        slot->buttonIndex = HALO_DS_LS;
         return;
     }
-    if (pt_dist(p, g.zoomCenter) <= MAX(g.zoomR * 1.4, 22.0)) {
+    if (pt_dist(p, g.rsCenter) <= MAX(g.rsR * 1.4, 22.0)) {
         slot->role = HaloTouchButton;
-        slot->buttonIndex = HALO_DS_ZOOM;
+        slot->buttonIndex = HALO_DS_RS;
         return;
     }
 
@@ -720,19 +805,19 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
     button_state(SDL_GAMEPAD_BUTTON_EAST,           (mask >> HALO_DS_B) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_WEST,           (mask >> HALO_DS_X) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_NORTH,          (mask >> HALO_DS_Y) & 1u);
-    button_state(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, (mask >> HALO_DS_LIGHT) & 1u);
-    button_state(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,  (mask >> HALO_DS_SWAP_G) & 1u);
-    button_state(SDL_GAMEPAD_BUTTON_LEFT_STICK,     (mask >> HALO_DS_CROUCH) & 1u);
-    button_state(SDL_GAMEPAD_BUTTON_RIGHT_STICK,    (mask >> HALO_DS_ZOOM) & 1u);
-    button_state(SDL_GAMEPAD_BUTTON_START,          (mask >> HALO_DS_PAUSE) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, (mask >> HALO_DS_RB) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,  (mask >> HALO_DS_LB) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_LEFT_STICK,     (mask >> HALO_DS_LS) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_RIGHT_STICK,    (mask >> HALO_DS_RS) & 1u);
+    button_state(SDL_GAMEPAD_BUTTON_START,          (mask >> HALO_DS_START) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_BACK,           (mask >> HALO_DS_BACK) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_DPAD_UP,        (mask >> HALO_DS_UP) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_DPAD_DOWN,      (mask >> HALO_DS_DOWN) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_DPAD_LEFT,      (mask >> HALO_DS_LEFT) & 1u);
     button_state(SDL_GAMEPAD_BUTTON_DPAD_RIGHT,     (mask >> HALO_DS_RIGHT) & 1u);
 
-    axis_state(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, ((mask >> HALO_DS_FIRE) & 1u) ? 1.0f : -1.0f);
-    axis_state(SDL_GAMEPAD_AXIS_LEFT_TRIGGER,  ((mask >> HALO_DS_GRENADE) & 1u) ? 1.0f : -1.0f);
+    axis_state(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, ((mask >> HALO_DS_RT) & 1u) ? 1.0f : -1.0f);
+    axis_state(SDL_GAMEPAD_AXIS_LEFT_TRIGGER,  ((mask >> HALO_DS_LT) & 1u) ? 1.0f : -1.0f);
     axis_state(SDL_GAMEPAD_AXIS_LEFTX, lx);
     axis_state(SDL_GAMEPAD_AXIS_LEFTY, ly);
     axis_state(SDL_GAMEPAD_AXIS_RIGHTX, rx);
@@ -754,7 +839,11 @@ static void eval_stick(CGPoint center, CGFloat ringR, CGPoint p, CGFloat deadFra
         [CATransaction setDisableActions:YES];
         _wireControls.hidden = hidden;
         _wireHide.hidden = self.hardwareConnected;
-        _wireHideLbl.string = self.userHidden ? @"SHOW" : @"HIDE";
+        CGPoint hc = CGPointMake(CGRectGetMidX(self.geom.hideRect), CGRectGetMidY(self.geom.hideRect));
+        CGFloat hr = self.geom.hideRect.size.width * 0.5;
+        if (hr > 0.5) {
+            set_shape_path(_wireHideIcon, make_eye_icon_path(hc, hr * 0.52, self.userHidden));
+        }
         for (int i = 0; i < HALO_DS_COUNT; i++) {
             BOOL on = ((mask >> i) & 1u) != 0;
             _wireBtn[i].fillColor = (on ? w_on : w_idle).CGColor;
@@ -971,7 +1060,7 @@ static void notify_hardware_controller_state(BOOL connected) {
         [self.sdlVC.view layoutIfNeeded];
     }
     self.controls.frame = b;
-    [self.controls arrangeLayout:layout];
+    [self.controls arrangeLayout:layout folded:(self.hingeStatus == 1)];
 
     NSString *line = [NSString stringWithFormat:@"%s, hinge %ld%s, game %@, controls %@",
         layout.separated ? "DS split" : "overlay",

@@ -107,14 +107,17 @@ xcrun devicectl device install app --device DEVICE_UDID \
 xcrun devicectl device process launch --device DEVICE_UDID com.yourname.haloce
 ```
 
-Downloaded unsigned IPAs must first be signed with your own Apple account.
-For packaged-IPA signing instructions, see the official
-[AltStore Classic setup guide](https://faq.altstore.io/) or
-[Sideloadly FAQ](https://sideloadly.io/faq). These signing tools have not been
-validated as part of this port; the documented Xcode route was used for the
-physical-device test. Follow your signing tool's refresh instructions before
-the provisioning profile expires. Keep the same account and bundle identifier
-when updating to preserve the app's data.
+Downloaded or locally built unsigned IPAs must be signed with your own Apple account
+before iOS will run them. The unsigned IPA omits `_CodeSignature` and
+`embedded.mobileprovision` and enables Files app sharing (`UIFileSharingEnabled` and
+`LSSupportsOpeningDocumentsInPlace`), so it can be signed directly with:
+
+- **[Sideloadly](https://sideloadly.io/faq)** (USB drag-and-drop)
+- **[AltStore](https://faq.altstore.io/) / [SideStore](https://sidestore.io/)**
+- **[LiveContainer](https://github.com/LiveContainer/LiveContainer)** (no JIT required)
+
+Follow your signing tool's refresh instructions before the provisioning profile expires.
+Keep the same account and bundle identifier when updating to preserve `Documents/save`.
 
 ### Optional manual extraction
 
@@ -157,20 +160,15 @@ in-app graphics settings menu are not implemented yet.
 
 ### Touch and controller input
 
-The left stick moves and the right stick aims. The four arrows navigate menus.
-A selects/jumps; B returns/melees; X reloads/uses; Y changes weapons. Separate
-buttons provide fire, grenade, crouch, zoom, flashlight, grenade selection,
-and pause. Hold buttons for held actions. “Hide controls” leaves a small toggle
-so a connected hardware controller can be used with an unobstructed picture.
-The first hardware controller shares player one with the on-screen controls.
+The on-screen gamepad mirrors the authentic Xbox controller layout:
+- **Left dynamic thumbstick** moves, and any empty area on the **right half** acts as a dynamic swipe camera stick.
+- **D-pad** navigates menus and maps to the 4 directional arrows.
+- **Face diamond (`A`, `B`, `X`, `Y`)** in Xbox layout (A bottom, B right, X left, Y top), **sculpted teardrop shoulders (`LT`, `LB`, `RT`, `RB`)**, stick clicks (**`L3`**, **`R3`**), and capsule system pills (**`BACK`**, **`START`**).
+- The circular **eye icon** at top center hides/shows the touch controls. When a physical controller (Xbox, PlayStation DualSense, or MFi) connects, touch controls hide automatically and player one shares input cleanly.
+- On **iPhone Duo**, half-folded clamshell and portrait DS Mode splits gameplay cleanly onto the upper display and renders a dedicated lower controller deck with the UNSC Eagle emblem. On the folded cover display, the app locks to landscape and scales the left stick down by 15% for comfortable thumb reach.
+
 Developer console messages, frame counters, profiling text and the menu's build label are omitted
 from the game picture. Diagnostic log files remain available in Documents.
-
-The app supports landscape only on iPhone and iPad, including XISO import and
-the Files picker. On iPadOS 26 and later it also requests the interface
-orientation lock for the full-screen scene; portrait is excluded from the
-app's orientation masks. iPadOS controls windowed multitasking and may
-letterbox the landscape app when a full-screen orientation lock is unavailable.
 Internet invite hosting and clipboard joining default to off on iOS. Local/network multiplayer is
 not yet validated. Bink intro videos remain unsupported by the upstream port.
 

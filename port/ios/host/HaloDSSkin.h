@@ -1,4 +1,4 @@
-/* Generic DS-mode controller deck renderer with on-demand remote skin pack caching.
+/* Generic data-driven iPhone Duo DS-mode controller deck renderer with on-demand remote skin pack caching.
    Pre-renders Retina CoreGraphics sprites and swaps CALayer contents on input with zero redraws. */
 #pragma once
 #import <UIKit/UIKit.h>
@@ -12,13 +12,13 @@ enum {
     HALO_DS_B,
     HALO_DS_X,
     HALO_DS_Y,
-    HALO_DS_FIRE,      /* RT */
-    HALO_DS_GRENADE,   /* LT */
-    HALO_DS_LIGHT,     /* RB */
-    HALO_DS_SWAP_G,    /* LB */
-    HALO_DS_CROUCH,    /* L3 */
-    HALO_DS_ZOOM,      /* R3 */
-    HALO_DS_PAUSE,     /* START */
+    HALO_DS_RT,        /* Right Trigger */
+    HALO_DS_LT,        /* Left Trigger */
+    HALO_DS_RB,        /* Right Bumper */
+    HALO_DS_LB,        /* Left Bumper */
+    HALO_DS_LS,        /* L3 */
+    HALO_DS_RS,        /* R3 */
+    HALO_DS_START,     /* START */
     HALO_DS_BACK,      /* BACK */
     HALO_DS_UP,
     HALO_DS_DOWN,
@@ -35,13 +35,13 @@ typedef struct {
     CGPoint lookCenter; CGFloat lookRingR; CGFloat lookKnobR;
     CGPoint dpadCenter; CGFloat dpadR; CGFloat dpadArmW;
     CGPoint faceCenter; CGFloat faceGap; CGFloat faceR;
-    CGRect fireRect;
-    CGRect grenadeRect;
-    CGRect lightRect;
-    CGRect swapGRect;
-    CGPoint crouchCenter; CGFloat crouchR;
-    CGPoint zoomCenter; CGFloat zoomR;
-    CGRect pauseRect;
+    CGPoint ltCenter; CGFloat ltR;
+    CGPoint lbCenter; CGFloat lbR;
+    CGPoint rtCenter; CGFloat rtR;
+    CGPoint rbCenter; CGFloat rbR;
+    CGPoint lsCenter; CGFloat lsR;
+    CGPoint rsCenter; CGFloat rsR;
+    CGRect startRect;
     CGRect backRect;
     CGRect hideRect;
     BOOL hideControls;
